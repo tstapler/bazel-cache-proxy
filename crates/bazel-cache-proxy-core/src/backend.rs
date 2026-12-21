@@ -14,6 +14,9 @@ pub struct FlushReport {
     pub manifest_key: Option<String>,
     /// Why nothing was published (nothing new, uploads disabled).
     pub skipped_reason: Option<String>,
+    /// Published, but something may be missing from the manifest (e.g. a concurrent run kept
+    /// hiding it); the next flush rewrites everything.
+    pub incomplete: Option<String>,
 }
 
 /// Pluggable async storage backend for cache entries.
