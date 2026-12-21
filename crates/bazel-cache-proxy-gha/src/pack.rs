@@ -563,6 +563,8 @@ struct Judge<'a> {
     tree_cap: u64,
     /// CAS hashes known to be inside a pack that stays in the chain (even if evicted locally).
     persisted: &'a HashSet<String>,
+    /// Verdicts per Tree hash, so many action results sharing one Tree read and decode it once.
+    tree_cache: std::cell::RefCell<HashMap<String, CasState>>,
 }
 
 impl Judge<'_> {
@@ -608,6 +610,18 @@ impl Judge<'_> {
 
     /// The state of an output directory: its `Tree` blob and every file inside it.
     fn tree(&self, digest: &Option<CasDigest>) -> CasState {
+        let Some(d) = digest.as_ref().filter(|d| d.size_bytes > 0) else {
+            return self.cas(digest);
+        };
+        if let Some(s) = self.tree_cache.borrow().get(&d.hash) {
+            return *s;
+        }
+        let s = self.tree_uncached(digest);
+        self.tree_cache.borrow_mut().insert(d.hash.clone(), s);
+        s
+    }
+
+    fn tree_uncached(&self, digest: &Option<CasDigest>) -> CasState {
         let state = self.cas(digest);
         let Some(t) = digest.as_ref().filter(|t| t.size_bytes > 0) else {
             return state;
@@ -971,6 +985,7 @@ impl PackBackend {
                 max_blob,
                 tree_cap: TREE_READ_CAP,
                 persisted: &none,
+                tree_cache: Default::default(),
             };
             let (all, deferred) = triage_ac(&judge, Self::list_local(&root));
             (chunk_by_size(&root, all, max_pack, max_blob), deferred)
@@ -1091,6 +1106,7 @@ impl PackBackend {
                 max_blob,
                 tree_cap: TREE_READ_CAP,
                 persisted: &plan_persisted,
+                tree_cache: Default::default(),
             };
             let (new, deferred) = triage_ac(&judge, new);
             (chunk_by_size(&plan_root, new, max_pack, max_blob), deferred)
@@ -1149,7 +1165,11 @@ impl PackBackend {
         // Anything not served any more must be found before the last read below.
         let (live, gone) = self.split_visible(std::mem::take(&mut base), &budget).await;
         base = live;
-        rewrite_next |= !gone.is_empty();
+        if !gone.is_empty() {
+            rewrite_next = true;
+            report.incomplete =
+                Some("a pack vanished during the flush; the next flush rewrites the cache".into());
+        }
         dropped.extend(gone);
 
         // Packs peers published after our plan are newer than ours, so they are listed last.
@@ -1318,12 +1338,9 @@ mod tests {
             if self.fail_restore {
                 return Err(CacheError::BackendUnavailable("down".into()));
             }
-            if key.contains("-pack-")
-                && self
-                    .exists_misses
-                    .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
-                    .is_ok()
-            {
+            let misses = self.exists_misses.load(SeqCst);
+            if key.contains("-pack-") && misses > 0 {
+                self.exists_misses.store(misses - 1, SeqCst);
                 return Ok(false);
             }
             Ok(self.entries.lock().unwrap().iter().any(|(k, _)| k == key))
@@ -2641,7 +2658,8 @@ mod tests {
             }),
         ));
         put(&a, EntryKind::CAS, b"new").await;
-        a.flush().await.unwrap();
+        let r = a.flush().await.unwrap();
+        assert!(r.incomplete.is_some(), "the vanished pack must be reported");
         assert!(newest_manifest_of(&t.inner)
             .packs
             .iter()
@@ -2797,6 +2815,7 @@ mod tests {
             max_blob,
             tree_cap: 1 << 10,
             persisted,
+            tree_cache: Default::default(),
         }
     }
 
@@ -2854,11 +2873,38 @@ mod tests {
     }
 
     #[test]
+    fn action_results_sharing_a_tree_read_it_once() {
+        let d = TempDir::new().unwrap();
+        let tree = unhex(GOLDEN_TREE);
+        std::fs::create_dir_all(d.path().join("CAS")).unwrap();
+        let path = d.path().join("CAS").join(hash_of('2'));
+        std::fs::write(&path, &tree).unwrap();
+        let all: HashSet<String> = "157".chars().map(hash_of).collect();
+        let j = judge(&d, 1000, &all);
+        let wire = unhex(GOLDEN_ACTION_RESULT);
+        // Stdout/stderr are persisted by hash, the Tree is the only file read.
+        let mut r = ActionResult::decode(wire.as_slice()).unwrap();
+        r.stdout_digest = None;
+        r.stderr_digest = None;
+        r.output_files.clear();
+        let wire = r.encode_to_vec();
+        assert_eq!(j.verdict(&wire), AcVerdict::Persist);
+        std::fs::remove_file(&path).unwrap();
+        // Without the memo this second result would find the Tree missing.
+        assert_eq!(j.verdict(&wire), AcVerdict::Persist);
+    }
+
+    #[test]
     fn a_tree_that_cannot_be_read_back_is_retried_not_trusted() {
         let d = TempDir::new().unwrap();
         // A directory in the blob's place: it has metadata (so looks present) but no content.
         std::fs::create_dir_all(d.path().join("CAS").join(hash_of('c'))).unwrap();
         let none = HashSet::new();
+        // A directory's reported size depends on the filesystem, so lift every size limit.
+        let j = Judge {
+            tree_cap: u64::MAX,
+            ..judge(&d, u64::MAX, &none)
+        };
         let r = ActionResult {
             output_directories: vec![bazel_cache_proxy_core::proto::reapi::OutputDirectory {
                 path: "d".into(),
@@ -2866,10 +2912,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(
-            judge(&d, 1 << 20, &none).verdict(&r.encode_to_vec()),
-            AcVerdict::Defer
-        );
+        assert_eq!(j.verdict(&r.encode_to_vec()), AcVerdict::Defer);
     }
 
     #[test]

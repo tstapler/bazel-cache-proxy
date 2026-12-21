@@ -33,6 +33,25 @@ enum Commands {
     },
 }
 
+/// Runs the shutdown flush, giving up after `bound` so a stuck upload cannot hang the process.
+async fn bounded_flush<F>(
+    flush: F,
+    bound: std::time::Duration,
+) -> Result<bazel_cache_proxy_core::backend::FlushReport, String>
+where
+    F: std::future::Future<
+        Output = Result<
+            bazel_cache_proxy_core::backend::FlushReport,
+            bazel_cache_proxy_core::error::CacheError,
+        >,
+    >,
+{
+    match tokio::time::timeout(bound, flush).await {
+        Ok(r) => r.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("timed out after {}s", bound.as_secs())),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -112,7 +131,8 @@ async fn main() {
             );
 
             // Servers stop on SIGTERM/Ctrl-C; publish pending writes before exiting.
-            match backend.flush().await {
+            let bound = std::time::Duration::from_secs(cfg.shutdown_flush_timeout_secs);
+            match bounded_flush(backend.flush(), bound).await {
                 Ok(report) => tracing::info!(?report, "flushed cache on shutdown"),
                 Err(e) => {
                     tracing::error!("flush on shutdown failed: {e}");
@@ -120,5 +140,24 @@ async fn main() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_flush_is_abandoned_at_the_bound() {
+        let r = bounded_flush(std::future::pending(), std::time::Duration::from_secs(120)).await;
+        assert_eq!(r.unwrap_err(), "timed out after 120s");
+    }
+
+    #[tokio::test]
+    async fn a_flush_that_finishes_in_time_returns_its_report() {
+        let ok = async { Ok(Default::default()) };
+        assert!(bounded_flush(ok, std::time::Duration::from_secs(1))
+            .await
+            .is_ok());
     }
 }
