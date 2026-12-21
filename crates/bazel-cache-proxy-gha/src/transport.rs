@@ -32,6 +32,12 @@ pub trait CacheTransport: Send + Sync + 'static {
     ) -> Result<Option<RestoredEntry>, CacheError>;
 
     async fn save(&self, key: &str, data: Vec<u8>) -> Result<SaveOutcome, CacheError>;
+
+    /// Whether an entry with exactly `key` is currently served. Backends that can answer
+    /// without downloading the entry should override this.
+    async fn exists(&self, key: &str) -> Result<bool, CacheError> {
+        Ok(self.restore(key, &[]).await?.is_some())
+    }
 }
 
 pub struct GhaTransport {
@@ -182,6 +188,20 @@ impl CacheTransport for GhaTransport {
             matched_key,
             data: data.to_vec(),
         }))
+    }
+
+    async fn exists(&self, key: &str) -> Result<bool, CacheError> {
+        let resp: DownloadResp = twirp(
+            &self.client,
+            "GetCacheEntryDownloadURL",
+            &DownloadReq {
+                key,
+                version: &self.client.version,
+                restore_keys: &[],
+            },
+        )
+        .await?;
+        Ok(resp.ok && !resp.signed_download_url.is_empty())
     }
 
     async fn save(&self, key: &str, data: Vec<u8>) -> Result<SaveOutcome, CacheError> {

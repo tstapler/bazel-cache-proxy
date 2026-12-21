@@ -16,7 +16,11 @@ and each lookup would cost a Twirp round-trip. Packs make a job cost a handful o
 Restore: look up the newest `<prefix>-manifest-*` (restore-key prefix match returns the most
 recently created), download the packs it lists, unpack into the disk cache. Flush: upload
 new blobs as new packs, then the new manifest (last, so it never points at a missing pack).
-Past `max_packs`, or when a listed pack was evicted, the whole local cache is republished.
+Past `max_packs` the whole local cache is republished. A pack the service evicted is dropped from
+the chain on restore and the next flush publishes a manifest without it, keeping surviving packs.
+Before publishing, a flush merges in packs from a newer manifest written by a concurrent run
+(verified to exist), and every pack it uploads must be served back before the manifest names it.
+Action results are only persisted together with outputs that will be persisted.
 Unpacking accepts only `ac/<64 hex>` and `cas/<64 hex>` regular files and verifies CAS content
 against its name.
 

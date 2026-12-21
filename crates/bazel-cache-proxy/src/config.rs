@@ -82,6 +82,10 @@ pub struct GhaConfig {
     /// Uncompressed bytes per pack.
     #[serde(default = "default_gha_pack_size")]
     pub max_pack_bytes: ByteSize,
+    /// Largest single blob to persist (as a pack of its own when above `max_pack_bytes`).
+    /// 0 means `max_pack_bytes`. The pack is held in memory about three times over.
+    #[serde(default)]
+    pub max_blob_bytes: ByteSize,
     /// Rewrite the whole cache once the manifest would list more packs than this.
     #[serde(default = "default_gha_max_packs")]
     pub max_packs: usize,
