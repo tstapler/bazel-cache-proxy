@@ -75,6 +75,7 @@ async fn build_gha(c: &crate::config::GhaConfig) -> Arc<dyn StorageBackend> {
         root: root.clone(),
         max_local_bytes: c.max_local_bytes.as_u64(),
         max_pack_bytes: c.max_pack_bytes.as_u64(),
+        max_blob_bytes: c.max_blob_bytes.as_u64(),
         max_packs: c.max_packs,
         upload,
         run_id: PackConfig::default_run_id(),

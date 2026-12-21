@@ -19,6 +19,7 @@ ignored by the config loader; it is read separately. Validate with `validate-con
 | `root` | `$RUNNER_TEMP/bazel-cache-proxy` | Local working cache |
 | `max_local_bytes` | `4 GiB` | LRU bound for the local cache |
 | `max_pack_bytes` | `200 MiB` | Uncompressed size per pack (held in memory while uploading) |
+| `max_blob_bytes` | `0` (= `max_pack_bytes`) | Largest single blob to persist; one above `max_pack_bytes` gets a pack of its own (about 3x its size in memory while built). Larger blobs are served locally but not persisted, and action results that reference them are not persisted either |
 | `max_packs` | `24` | When a manifest would list more packs, the whole cache is rewritten as fresh packs |
 | `upload` | `true` | Publish on flush. `BAZEL_CACHE_PROXY_UPLOAD` set to `false`, `0`, `no` or `off` forces `false` |
 

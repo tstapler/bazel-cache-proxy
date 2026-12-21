@@ -9,6 +9,7 @@ repository = "https://github.com/tstapler/bazel-cache-proxy"
 [dependencies]
 bazel-cache-proxy-core = { path = "../bazel-cache-proxy-core", version = "0.1.0" }
 bazel-cache-proxy-disk = { path = "../bazel-cache-proxy-disk", version = "0.1.0" }
+prost = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
