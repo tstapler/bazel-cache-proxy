@@ -127,6 +127,8 @@ struct State {
     degraded: bool,
     /// An unpack failed part-way, so some local blobs belong to no pack: rewrite everything.
     force_compact: bool,
+    /// Packs dropped on restore; a concurrent manifest must not resurrect them.
+    dropped: HashSet<String>,
     /// The restore hit a transient error, so the chain may be longer than what was loaded.
     /// Publishing a manifest now would hide the packs we failed to see.
     restore_unsafe: bool,
@@ -138,6 +140,7 @@ struct Restored {
     packs: Vec<PackRef>,
     /// Blobs unpacked from packs that were then dropped; they need a pack of their own.
     orphaned: Vec<(EntryKind, String)>,
+    dropped: HashSet<String>,
     degraded: bool,
     force_compact: bool,
     transient_error: bool,
@@ -188,6 +191,7 @@ impl PackBackend {
                 state.new_blobs.extend(r.orphaned);
                 state.degraded = r.degraded;
                 state.force_compact = r.force_compact;
+                state.dropped = r.dropped;
                 state.restore_unsafe = r.transient_error;
             }
             Ok(None) => info!("no cache manifest found; starting cold"),
@@ -243,6 +247,7 @@ impl PackBackend {
         let mut r = Restored {
             packs: Vec::new(),
             orphaned: Vec::new(),
+            dropped: HashSet::new(),
             degraded: false,
             force_compact: false,
             transient_error: false,
@@ -262,6 +267,7 @@ impl PackBackend {
                             if stats.rejected > 0 {
                                 warn!(pack = %pack.key, rejected = stats.rejected, "rejected invalid pack entries; dropping the pack");
                                 r.degraded = true;
+                                r.dropped.insert(pack.key.clone());
                                 r.orphaned.extend(stats.written);
                             } else {
                                 r.bytes += pack.bytes;
@@ -270,6 +276,7 @@ impl PackBackend {
                         }
                         Err(e) => {
                             warn!(pack = %pack.key, "unpack failed: {e}");
+                            r.dropped.insert(pack.key.clone());
                             r.degraded = true;
                             r.force_compact = true;
                         }
@@ -277,6 +284,7 @@ impl PackBackend {
                 }
                 Ok(None) => {
                     warn!(pack = %pack.key, "pack listed in manifest is gone (evicted?)");
+                    r.dropped.insert(pack.key.clone());
                     r.degraded = true;
                 }
                 Err(e) => {
@@ -524,7 +532,7 @@ impl StorageBackend for PackBackend {
         let _flushing = self.flush_lock.lock().await;
 
         // Take the pending set so concurrent `put`s are never blocked by network I/O below.
-        let (taken, packs, force_compact, seq) = {
+        let (taken, packs, force_compact, dropped, seq) = {
             let mut st = self.state.lock().await;
             if st.restore_unsafe {
                 warn!("not publishing: an earlier restore error means a new manifest could hide existing packs");
@@ -538,10 +546,14 @@ impl StorageBackend for PackBackend {
                 std::mem::take(&mut st.new_blobs),
                 st.packs.clone(),
                 st.force_compact,
+                st.dropped.clone(),
                 st.flush_seq,
             )
         };
-        match self.publish(&taken, packs, force_compact, seq).await {
+        match self
+            .publish(&taken, packs, force_compact, &dropped, seq)
+            .await
+        {
             Ok((report, keep)) => {
                 let mut st = self.state.lock().await;
                 st.packs = keep;
@@ -560,7 +572,11 @@ impl StorageBackend for PackBackend {
 impl PackBackend {
     /// Packs listed by the newest manifest that `known` does not contain, verified to exist.
     /// A concurrent run published them after our restore; dropping them would orphan its work.
-    async fn foreign_packs(&self, known: &[PackRef]) -> Result<Vec<PackRef>, CacheError> {
+    async fn foreign_packs(
+        &self,
+        known: &[PackRef],
+        dropped: &HashSet<String>,
+    ) -> Result<Vec<PackRef>, CacheError> {
         let prefixes = [format!("{}-manifest-", self.cfg.prefix)];
         let Some(entry) = self
             .transport
@@ -577,7 +593,7 @@ impl PackBackend {
         }
         let mut out = Vec::new();
         for p in m.packs {
-            if known.iter().any(|k| k.key == p.key) {
+            if dropped.contains(&p.key) || known.iter().any(|k| k.key == p.key) {
                 continue;
             }
             if self.transport.exists(&p.key).await? {
@@ -601,6 +617,7 @@ impl PackBackend {
         taken: &HashSet<(EntryKind, String)>,
         packs: Vec<PackRef>,
         force_compact: bool,
+        dropped: &HashSet<String>,
         seq: u64,
     ) -> Result<(FlushReport, Vec<PackRef>), CacheError> {
         let root = self.cfg.root.clone();
@@ -609,9 +626,11 @@ impl PackBackend {
             self.cfg.blob_limit(),
             self.cfg.max_packs,
         );
-        // Foreign packs go first: manifest order is application order on restore.
-        let mut existing = self.foreign_packs(&packs).await?;
-        existing.extend(packs);
+        // Manifest order is application order on restore: packs published after our restore
+        // are newer than the ones we restored.
+        let foreign = self.foreign_packs(&packs, dropped).await?;
+        let mut existing = packs;
+        existing.extend(foreign.iter().cloned());
         let mut new: Vec<_> = taken.iter().cloned().collect();
         new.sort_by(|a, b| a.1.cmp(&b.1));
         let plan_root = root.clone();
@@ -629,7 +648,8 @@ impl PackBackend {
         .await
         .map_err(|e| CacheError::Internal(e.to_string()))?;
 
-        let mut keep = if compact { Vec::new() } else { existing };
+        // Foreign packs were never unpacked here, so a rewrite from local files must keep them.
+        let mut keep = if compact { foreign } else { existing };
         let mut report = FlushReport {
             compacted: compact,
             ..Default::default()
@@ -928,6 +948,27 @@ mod tests {
             .unwrap();
         assert_eq!(read(&c, EntryKind::CAS, &ha).await.unwrap(), b"from a");
         assert_eq!(read(&c, EntryKind::CAS, &hb).await.unwrap(), b"from b");
+    }
+
+    #[tokio::test]
+    async fn compaction_keeps_packs_merged_from_a_concurrent_run() {
+        let t = Arc::new(FakeTransport::default());
+        let dirs: Vec<_> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+        let mut c = cfg(&dirs[0], "1-1");
+        c.max_packs = 1;
+        let a = PackBackend::open(c, t.clone()).await.unwrap();
+        let b = PackBackend::open(cfg(&dirs[1], "2-1"), t.clone())
+            .await
+            .unwrap();
+        let ha = put(&a, EntryKind::CAS, b"from a").await;
+        let hb = put(&b, EntryKind::CAS, b"from b").await;
+        b.flush().await.unwrap();
+        assert!(a.flush().await.unwrap().compacted);
+        let c = PackBackend::open(cfg(&dirs[2], "3-1"), t.clone())
+            .await
+            .unwrap();
+        assert!(read(&c, EntryKind::CAS, &ha).await.is_some());
+        assert!(read(&c, EntryKind::CAS, &hb).await.is_some());
     }
 
     #[tokio::test]
