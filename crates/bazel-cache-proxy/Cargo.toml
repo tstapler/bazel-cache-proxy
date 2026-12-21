@@ -33,5 +33,6 @@ bytesize = { workspace = true }
 futures = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tokio-test = { workspace = true }
 tempfile = { workspace = true }

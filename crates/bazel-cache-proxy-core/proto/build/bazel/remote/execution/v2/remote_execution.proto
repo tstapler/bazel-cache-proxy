@@ -17,15 +17,23 @@ message ActionResult {
   repeated OutputFile output_files = 2;
   repeated OutputDirectory output_directories = 3;
   int32 exit_code = 4;
-  Digest stdout_digest = 8;
-  Digest stderr_digest = 9;
+  bytes stdout_raw = 5;
+  Digest stdout_digest = 6;
+  bytes stderr_raw = 7;
+  Digest stderr_digest = 8;
+  // Upstream: ExecutedActionMetadata. Kept as opaque bytes (same wire type) so the vendored
+  // subset needs no google.protobuf imports; the proxy only stores and returns it.
+  bytes execution_metadata = 9;
   repeated OutputSymlink output_file_symlinks = 10;
   repeated OutputSymlink output_directory_symlinks = 11;
+  repeated OutputSymlink output_symlinks = 12;
 }
 
 message OutputFile {
   string path = 1;
   Digest digest = 2;
+  bool is_executable = 4;
+  bytes contents = 5;
 }
 
 message OutputDirectory {

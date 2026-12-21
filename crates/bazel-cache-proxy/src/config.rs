@@ -16,6 +16,10 @@ pub struct Config {
     #[serde(default = "default_metrics_path")]
     pub metrics_path: String,
 
+    /// Upper bound, in seconds, on the final cache flush at shutdown (default: 120).
+    #[serde(default = "default_shutdown_flush_timeout_secs")]
+    pub shutdown_flush_timeout_secs: u64,
+
     pub backend: BackendConfig,
 }
 
@@ -24,6 +28,9 @@ fn default_http_addr() -> String {
 }
 fn default_grpc_addr() -> String {
     "127.0.0.1:9091".to_string()
+}
+fn default_shutdown_flush_timeout_secs() -> u64 {
+    120
 }
 fn default_metrics_path() -> String {
     "/metrics".to_string()
@@ -143,6 +150,16 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_flush_timeout_defaults_to_two_minutes_and_is_configurable() {
+        let base = "[backend]\ntype = \"disk\"\nroot = \"/tmp/c\"\n";
+        let d: Config = toml::from_str(base).unwrap();
+        assert_eq!(d.shutdown_flush_timeout_secs, 120);
+        let c: Config =
+            toml::from_str(&format!("shutdown_flush_timeout_secs = 7\n{base}")).unwrap();
+        assert_eq!(c.shutdown_flush_timeout_secs, 7);
+    }
 
     #[test]
     fn config_toml_disk_backend_round_trips() {

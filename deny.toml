@@ -1,0 +1,8 @@
+[advisories]
+ignore = [
+    # Reviewed 2026-12-21; revisit by 2027-03-21 (or when object_store drops chrono/humantime).
+    # chrono and humantime are unmaintained, reached only through object_store (the S3/GCS
+    # backends); there is no patched release to move to. Revisit when object_store drops them.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; transitive via object_store, no fix available" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained (wraps chrono); transitive via object_store, no fix available" },
+]
