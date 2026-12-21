@@ -395,4 +395,55 @@ mod tests {
         let err = transport(&s).restore("k", &[]).await.err().unwrap();
         assert!(!err.to_string().contains("tok"));
     }
+
+    fn version_of(salt: &str) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(salt.as_bytes()))
+    }
+
+    #[tokio::test]
+    async fn exists_asks_for_the_exact_key_and_version_without_restore_keys() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("{SVC}/GetCacheEntryDownloadURL")))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "key": "k", "version": version_of("v"), "restoreKeys": []
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "signed_download_url": format!("{}/blob", s.uri())
+            })))
+            .expect(1)
+            .mount(&s)
+            .await;
+        // `exists` must not download the entry.
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&s)
+            .await;
+        assert!(transport(&s).exists("k").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn exists_is_false_when_the_service_reports_a_miss() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("{SVC}/GetCacheEntryDownloadURL")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": false})),
+            )
+            .mount(&s)
+            .await;
+        assert!(!transport(&s).exists("k").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn exists_is_false_for_ok_without_a_download_url() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .mount(&s)
+            .await;
+        assert!(!transport(&s).exists("k").await.unwrap());
+    }
 }

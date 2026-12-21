@@ -405,6 +405,7 @@ dependencies = [
  "bazel-cache-proxy-core",
  "bazel-cache-proxy-disk",
  "futures",
+ "prost",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
