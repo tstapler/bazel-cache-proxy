@@ -404,8 +404,10 @@ name = "bazel-cache-proxy-gha"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bazel-cache-proxy-core",
  "bazel-cache-proxy-disk",
+ "bytes",
  "futures",
  "prost",
  "reqwest 0.12.28",

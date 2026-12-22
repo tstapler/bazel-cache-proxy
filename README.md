@@ -76,16 +76,18 @@ and signed storage URLs are never logged. See [SECURITY.md](SECURITY.md).
   ([toolkit source](https://github.com/actions/toolkit/tree/main/packages/cache) is the
   reference); it can change.
 - Repository budget is 10 GB by default and shared with every other cache; entries unused for
-  7 days are evicted. A pack is held in memory while built and uploaded (default cap 200 MiB
-  uncompressed per pack).
+  7 days are evicted. Packs are built into and restored through scratch files under
+  `<root>/.pack-tmp` (default cap 200 MiB uncompressed per pack).
 - Cache scoping follows GitHub's rules: pull-request runs write to their own merge-ref scope
   and read the base branch's.
 - **Last writer wins per prefix.** Two jobs that start from the same manifest each publish a
   manifest listing the old packs plus their own; the newer manifest hides the other's new
   packs (they become garbage until evicted). Give concurrent jobs (matrix legs) distinct
   `prefix` values, or let only one of them upload.
-- Memory: a pack is built and uploaded from memory, and up to four are downloaded at once on
-  restore. Budget a few times `max_pack_bytes`; one blob larger than that becomes its own pack.
+- Memory and disk: packs are streamed (tar, zstd, 32 MiB upload blocks, four in flight), so memory
+  does not grow with `max_pack_bytes` or `max_blob_bytes`. Scratch disk holds up to four
+  downloaded packs on restore, or one pack being built. A blob larger than `max_pack_bytes`
+  becomes its own pack.
 - Each compaction (every `max_packs` packs) leaves the old packs and manifests in the
   repository budget until GitHub evicts them.
 - `--remote_cache_compression` is accepted but has no effect over HTTP (Bazel sends uncompressed

@@ -32,8 +32,12 @@ impl GhaClient {
     }
 
     pub fn new(results_url: String, token: String, version_salt: &str) -> Result<Self, CacheError> {
+        // No whole-request timeout: a 1 GB transfer legitimately outlasts any fixed value.
+        // Stalls are caught by `read_timeout`; Twirp calls and blob PUTs set their own
+        // per-request timeout (see transport.rs).
         let http = Client::builder()
-            .timeout(std::time::Duration::from_secs(600))
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .read_timeout(std::time::Duration::from_secs(60))
             .build()
             .map_err(|e| CacheError::Internal(e.to_string()))?;
         let version = format!("{:x}", Sha256::digest(version_salt.as_bytes()));

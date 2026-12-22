@@ -40,3 +40,24 @@ against its name.
 That is simpler and needs no proxy. The proxy adds: Bazel serving only what a build asks for,
 incremental publish (new blobs only, instead of re-archiving the whole disk cache), and
 hit/miss counters. It costs one more process per job and an undocumented-protocol dependency.
+
+## Large entries: streaming and block upload
+
+A single multi-gigabyte `Put Blob` has no retry granularity and, without an `x-ms-version`
+header, falls under the oldest service limits, so large entries follow `actions/toolkit`
+(`uploadCacheArchiveSDK` in `packages/cache/src/internal/uploadUtils.ts`: the Azure SDK's
+`uploadFile` with 32 MiB blocks, concurrency 4, 128 MiB single-shot threshold; defaults in
+`options.ts`). Entries over 32 MiB are uploaded as `Put Block` calls (fixed-width base64 ids,
+four in flight) followed by one `Put Block List`. Every storage request retries 5xx, 429, 408
+and transport errors with exponential backoff; a failed block is re-sent alone. Timeouts are
+per request and scale with size (30 s plus bytes at 256 KiB/s); the client has no whole-request
+timeout, only connect and read-stall timeouts, because a 1 GB transfer outlasts any fixed value.
+
+Memory stays flat: a pack is built by streaming each blob through tar and zstd into a scratch
+file, uploaded from that file block by block, and restored by streaming the download to a scratch
+file that is unpacked entry by entry (CAS digests are verified while copying). The scratch
+directory `<root>/.pack-tmp` is emptied on startup. This is why `max_blob_bytes` may go up to
+2 GiB; the remaining cost is scratch disk, not RAM.
+
+What is not verified: only wiremock fakes exercise the Azure semantics here, not the real
+service.
