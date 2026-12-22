@@ -7,7 +7,10 @@ use sha2::{Digest, Sha256};
 /// `ACTIONS_RESULTS_URL` and `ACTIONS_RUNTIME_TOKEN` are only injected into JavaScript/Docker
 /// actions, not into `run:` steps; see the README for how to export them.
 pub struct GhaClient {
+    /// Twirp calls and blob uploads: connect timeout only; callers set per-request timeouts.
     pub(crate) http: Client,
+    /// Blob downloads: also fails a transfer that stalls.
+    pub(crate) download: Client,
     results_url: String,
     token: String,
     /// Cache "version" sent with every key; entries with another version never match.
@@ -32,17 +35,38 @@ impl GhaClient {
     }
 
     pub fn new(results_url: String, token: String, version_salt: &str) -> Result<Self, CacheError> {
-        // No whole-request timeout: a 1 GB transfer legitimately outlasts any fixed value.
-        // Stalls are caught by `read_timeout`; Twirp calls and blob PUTs set their own
-        // per-request timeout (see transport.rs).
-        let http = Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(30))
-            .read_timeout(std::time::Duration::from_secs(60))
-            .build()
-            .map_err(|e| CacheError::Internal(e.to_string()))?;
+        Self::with_download_stall_timeout(
+            results_url,
+            token,
+            version_salt,
+            std::time::Duration::from_secs(60),
+        )
+    }
+
+    /// `stall` is how long a download may go without receiving a byte.
+    pub(crate) fn with_download_stall_timeout(
+        results_url: String,
+        token: String,
+        version_salt: &str,
+        stall: std::time::Duration,
+    ) -> Result<Self, CacheError> {
+        // No whole-request timeout on either client: a 1 GB transfer outlasts any fixed value.
+        // Requests that send a body use `http` and set their own per-request timeout (see
+        // transport.rs). `read_timeout` also bounds the wait for response headers, which for an
+        // upload includes sending the body, so only `download` carries it.
+        let build = |read: Option<std::time::Duration>| {
+            let mut b = Client::builder().connect_timeout(std::time::Duration::from_secs(30));
+            if let Some(d) = read {
+                b = b.read_timeout(d);
+            }
+            b.build().map_err(|e| CacheError::Internal(e.to_string()))
+        };
+        let http = build(None)?;
+        let download = build(Some(stall))?;
         let version = format!("{:x}", Sha256::digest(version_salt.as_bytes()));
         Ok(Self {
             http,
+            download,
             results_url,
             token,
             version,

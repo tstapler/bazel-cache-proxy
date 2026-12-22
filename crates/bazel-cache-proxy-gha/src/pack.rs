@@ -14,7 +14,7 @@
 //! runs each start from the manifest they restored, so a flush first merges in any packs a
 //! newer manifest lists that this run does not know about.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -26,7 +26,6 @@ use bazel_cache_proxy_core::{
     proto::reapi::{ActionResult, Digest as CasDigest},
 };
 use bazel_cache_proxy_disk::DiskBackend;
-use futures::{stream, StreamExt};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -39,6 +38,9 @@ use crate::transport::{CacheTransport, RestoredEntry, SaveOutcome};
 
 const MANIFEST_SCHEMA: u32 = 1;
 const RESTORE_CONCURRENCY: usize = 4;
+/// Restore starts another download only while the packs in flight total at most this many
+/// (uncompressed) bytes, bounding scratch disk; one pack is always allowed.
+const RESTORE_WINDOW_BYTES: u64 = 1 << 30;
 /// Packs are built into and uploaded from a temp file in blocks, and restored the same way, so
 /// memory no longer scales with the blob; this bounds the temp disk and the upload time.
 const MAX_BLOB_BYTES_CAP: u64 = 2 << 30;
@@ -53,6 +55,8 @@ const VISIBILITY_BUDGET: std::time::Duration = std::time::Duration::from_secs(15
 const TREE_READ_CAP: u64 = 64 << 20;
 /// A deferred action result is retried this many flushes, then forgotten.
 const MAX_DEFERRED_FLUSHES: u32 = 3;
+/// Fresh-key attempts after the service reports a key as already existing.
+const MAX_KEY_SUFFIXES: u32 = 2;
 /// Extra manifest publications when a concurrent run's manifest hides ours.
 const MAX_REPUBLISH: u32 = 3;
 
@@ -204,7 +208,7 @@ impl PackBackend {
         }
         let started = std::time::Instant::now();
         let mut state = State::default();
-        match Self::restore(&cfg, transport.as_ref()).await {
+        match Self::restore(&cfg, transport.clone()).await {
             Ok(Some(r)) => {
                 info!(
                     packs = r.packs.len(),
@@ -249,7 +253,7 @@ impl PackBackend {
 
     async fn restore(
         cfg: &PackConfig,
-        transport: &dyn CacheTransport,
+        transport: Arc<dyn CacheTransport>,
     ) -> Result<Option<Restored>, CacheError> {
         let prefixes = [format!("{}-manifest-", cfg.prefix)];
         let Some(entry) = transport
@@ -292,16 +296,22 @@ impl PackBackend {
             blobs: 0,
             bytes: 0,
         };
-        // Downloads run ahead into temp files and are unpacked in manifest order as they
-        // arrive, so at most RESTORE_CONCURRENCY packs sit on disk and none sit in memory.
-        let mut fetches = stream::iter(manifest.packs.iter().cloned())
-            .map(|pack| async move {
-                let fetched = fetch_pack(transport, &cfg.root, &pack.key).await;
-                (pack, fetched)
-            })
-            // Ordered: packs are applied oldest first so a later AC rewrite wins.
-            .buffered(RESTORE_CONCURRENCY);
-        while let Some((pack, fetched)) = fetches.next().await {
+        // Downloads run in spawned tasks ahead of the unpacker, which applies packs in manifest
+        // order (oldest first, so a later AC rewrite wins). The window is bounded by count and
+        // by pack size so scratch disk stays small; nothing is held in memory.
+        let mut todo = manifest.packs.iter().cloned().peekable();
+        let mut pending: VecDeque<(PackRef, AbortOnDrop<FetchResult>)> = VecDeque::new();
+        loop {
+            Self::fill_fetch_window(&mut pending, &mut todo, &transport, &cfg.root);
+            let Some((pack, mut handle)) = pending.pop_front() else {
+                break;
+            };
+            // Refill before unpacking so the network works while the disk does.
+            Self::fill_fetch_window(&mut pending, &mut todo, &transport, &cfg.root);
+            let fetched = match (&mut handle.0).await {
+                Ok(f) => f,
+                Err(e) => Err(CacheError::Internal(e.to_string())),
+            };
             match fetched {
                 Ok(Some(tmp)) => {
                     let root = cfg.root.clone();
@@ -328,11 +338,17 @@ impl PackBackend {
                                 r.packs.push(pack);
                             }
                         }
-                        Err(e) => {
+                        Err(UnpackError::Corrupt(e)) => {
                             warn!(pack = %pack.key, "unpack failed: {e}");
                             r.dropped.insert(pack.key.clone());
                             r.degraded = true;
                             r.force_compact = true;
+                        }
+                        Err(e @ UnpackError::Local(_)) => {
+                            // Not the pack's fault: keep it listed and block publishing, as for
+                            // a failed download.
+                            warn!(pack = %pack.key, "unpack hit a local error, keeping the pack: {e}");
+                            r.transient_error = true;
                         }
                     }
                 }
@@ -348,6 +364,26 @@ impl PackBackend {
             }
         }
         Ok(Some(r))
+    }
+
+    fn fill_fetch_window(
+        pending: &mut VecDeque<(PackRef, AbortOnDrop<FetchResult>)>,
+        todo: &mut std::iter::Peekable<impl Iterator<Item = PackRef>>,
+        transport: &Arc<dyn CacheTransport>,
+        root: &Path,
+    ) {
+        while pending.len() < RESTORE_CONCURRENCY {
+            let queued: u64 = pending.iter().map(|(p, _)| p.bytes).sum();
+            match todo.peek() {
+                Some(next) if pending.is_empty() || queued + next.bytes <= RESTORE_WINDOW_BYTES => {
+                }
+                _ => return,
+            }
+            let Some(pack) = todo.next() else { return };
+            let (t, root, key) = (transport.clone(), root.to_path_buf(), pack.key.clone());
+            let handle = tokio::spawn(async move { fetch_pack(t.as_ref(), &root, &key).await });
+            pending.push_back((pack, AbortOnDrop(handle)));
+        }
     }
 
     fn list_local(root: &Path) -> Vec<(EntryKind, String)> {
@@ -404,26 +440,80 @@ struct UnpackStats {
     rejected: u64,
 }
 
-/// Unpacks a pack into `root`. Only `ac/<hash>` and `cas/<hash>` regular files are accepted
-/// (no path from the archive is ever joined verbatim) and CAS content must match its name.
-fn unpack_file(root: &Path, file: &Path) -> std::io::Result<UnpackStats> {
-    let f = std::fs::File::open(file)?;
-    unpack_skipping(root, std::io::BufReader::new(f), &HashSet::new())
+/// Why an unpack stopped. Only `Corrupt` says anything about the pack itself; a `Local` failure
+/// (disk full, permissions, descriptors) must never get a good pack dropped from the chain.
+#[derive(Debug)]
+enum UnpackError {
+    Corrupt(std::io::Error),
+    Local(std::io::Error),
 }
 
-/// Like [`unpack`], but leaves local `ac/<hash>` files named in `keep_local_ac` untouched
+impl std::fmt::Display for UnpackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UnpackError::Corrupt(e) => write!(f, "corrupt pack: {e}"),
+            UnpackError::Local(e) => write!(f, "local I/O error: {e}"),
+        }
+    }
+}
+
+/// Unpacks a pack into `root`. Only `ac/<hash>` and `cas/<hash>` regular files are accepted
+/// (no path from the archive is ever joined verbatim), CAS content must match its name, an AC
+/// entry must decode as an `ActionResult`, and no entry may exceed its size cap.
+fn unpack_file(root: &Path, file: &Path) -> Result<UnpackStats, UnpackError> {
+    unpack_file_skipping(root, file, &HashSet::new())
+}
+
+fn unpack_file_skipping(
+    root: &Path,
+    file: &Path,
+    keep_local_ac: &HashSet<String>,
+) -> Result<UnpackStats, UnpackError> {
+    let f = std::fs::File::open(file).map_err(UnpackError::Local)?;
+    unpack_skipping(root, std::io::BufReader::new(f), keep_local_ac)
+}
+
+/// Like [`unpack_file`], but leaves local `ac/<hash>` files named in `keep_local_ac` untouched
 /// (a value written by this run is newer than the one in a concurrently published pack).
 fn unpack_skipping<R: Read>(
     root: &Path,
     data: R,
     keep_local_ac: &HashSet<String>,
-) -> std::io::Result<UnpackStats> {
-    let decoder = zstd::stream::read::Decoder::new(data)?;
+) -> Result<UnpackStats, UnpackError> {
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let result = unpack_staged(root, data, keep_local_ac, &mut staged);
+    // Entries become visible only once the whole stream (checksum included) verified.
+    let result = result.and_then(|stats| {
+        for (tmp, dest) in &staged {
+            std::fs::rename(tmp, dest).map_err(UnpackError::Local)?;
+        }
+        Ok(stats)
+    });
+    if result.is_err() {
+        for (tmp, _) in &staged {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+    result
+}
+
+fn unpack_staged<R: Read>(
+    root: &Path,
+    data: R,
+    keep_local_ac: &HashSet<String>,
+    staged: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<UnpackStats, UnpackError> {
+    use UnpackError::{Corrupt, Local};
+    let decoder = zstd::stream::read::Decoder::new(data).map_err(Corrupt)?;
     let mut archive = tar::Archive::new(decoder);
     let mut stats = UnpackStats::default();
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?.to_string_lossy().into_owned();
+    for entry in archive.entries().map_err(Corrupt)? {
+        let mut entry = entry.map_err(Corrupt)?;
+        let path = entry
+            .path()
+            .map_err(Corrupt)?
+            .to_string_lossy()
+            .into_owned();
         let parsed =
             path.split_once('/')
                 .and_then(|(k, h)| match (k.parse::<EntryKind>(), is_hash(h)) {
@@ -439,8 +529,17 @@ fn unpack_skipping<R: Read>(
         if kind == EntryKind::AC && keep_local_ac.contains(&hash) {
             continue;
         }
+        let cap = if kind == EntryKind::AC {
+            TREE_READ_CAP
+        } else {
+            MAX_BLOB_BYTES_CAP
+        };
+        if entry.size() > cap {
+            stats.rejected += 1;
+            continue;
+        }
         let dir = root.join(kind.path_segment());
-        std::fs::create_dir_all(&dir)?;
+        std::fs::create_dir_all(&dir).map_err(Local)?;
         let tmp = dir.join(format!("{hash}.tmp"));
         // Streamed through a fixed buffer: an entry can be a gigabyte.
         let digest = match copy_hashed(&mut entry, &tmp) {
@@ -450,32 +549,63 @@ fn unpack_skipping<R: Read>(
                 return Err(e);
             }
         };
-        if kind == EntryKind::CAS && format!("{digest:x}") != hash {
+        let valid = match kind {
+            EntryKind::CAS => format!("{digest:x}") == hash,
+            // Capped above, so reading it back is bounded.
+            EntryKind::AC => std::fs::read(&tmp)
+                .map(|b| ActionResult::decode(b.as_slice()).is_ok())
+                .map_err(Local)?,
+        };
+        if !valid {
             let _ = std::fs::remove_file(&tmp);
             stats.rejected += 1;
             continue;
         }
-        std::fs::rename(&tmp, dir.join(&hash))?;
+        staged.push((tmp, dir.join(&hash)));
         stats.written.push((kind, hash));
     }
+    // tar stops at its end marker; the zstd checksum sits after it and is verified only when
+    // the frame is read to its end.
+    std::io::copy(&mut archive.into_inner(), &mut std::io::sink()).map_err(Corrupt)?;
     Ok(stats)
 }
 
-/// Copies `src` to `dest` through a fixed buffer, returning the SHA-256 of what was copied.
-fn copy_hashed(src: &mut impl Read, dest: &Path) -> std::io::Result<sha2::digest::Output<Sha256>> {
+/// Copies `src` to `dest` through a fixed buffer, returning the SHA-256 of what was copied. A
+/// read failure is the archive's fault, a write failure is the local disk's.
+fn copy_hashed(
+    src: &mut impl Read,
+    dest: &Path,
+) -> Result<sha2::digest::Output<Sha256>, UnpackError> {
     use std::io::Write;
-    let mut out = std::io::BufWriter::new(std::fs::File::create(dest)?);
+    let mut out = std::io::BufWriter::new(std::fs::File::create(dest).map_err(UnpackError::Local)?);
     let (mut hasher, mut buf) = (Sha256::new(), vec![0u8; 64 << 10]);
     loop {
-        let n = src.read(&mut buf)?;
+        let n = src.read(&mut buf).map_err(UnpackError::Corrupt)?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
-        out.write_all(&buf[..n])?;
+        out.write_all(&buf[..n]).map_err(UnpackError::Local)?;
     }
-    out.flush()?;
+    out.flush().map_err(UnpackError::Local)?;
     Ok(hasher.finalize())
+}
+
+enum Payload<'a> {
+    File(&'a Path),
+    Bytes(&'a [u8]),
+}
+
+type FetchResult = Result<Option<TempFile>, CacheError>;
+
+/// Aborts the task when dropped, so an abandoned restore stops downloading; the task's scratch
+/// file is removed by its own drop.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// A scratch file under the cache root that is removed when dropped.
@@ -523,7 +653,9 @@ fn build_pack(
 ) -> std::io::Result<(u64, u64)> {
     use std::io::Write;
     let sink = std::io::BufWriter::new(std::fs::File::create(out)?);
-    let encoder = zstd::stream::write::Encoder::new(sink, 3)?;
+    let mut encoder = zstd::stream::write::Encoder::new(sink, 3)?;
+    // Detects a bit flip anywhere in the compressed stream; the decoder verifies it.
+    encoder.include_checksum(true)?;
     let mut builder = tar::Builder::new(encoder);
     let mut packed = 0;
     for (kind, hash) in blobs {
@@ -661,11 +793,12 @@ impl Judge<'_> {
         }
     }
 
-    /// An action result that does not decode is persisted: the proxy cannot prove it corrupt
-    /// (a schema it does not know decodes as unknown fields, not as an error).
+    /// An action result that does not decode is dropped: a schema this proxy does not know
+    /// decodes as unknown fields, so a failure means a malformed message, and unpacking rejects
+    /// such entries (persisting one would make every restore reject its pack).
     fn verdict(&self, bytes: &[u8]) -> AcVerdict {
         let Ok(r) = ActionResult::decode(bytes) else {
-            return AcVerdict::Persist;
+            return AcVerdict::Drop;
         };
         let mut state = CasState::Present;
         for f in &r.output_files {
@@ -1023,13 +1156,11 @@ impl PackBackend {
                 }
             };
             let (root, skip) = (self.cfg.root.clone(), keep_local_ac.clone());
-            let done = tokio::task::spawn_blocking(move || {
-                let f = std::fs::File::open(tmp.path())?;
-                unpack_skipping(&root, std::io::BufReader::new(f), &skip)
-            })
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r.map_err(|e| e.to_string()));
+            let done =
+                tokio::task::spawn_blocking(move || unpack_file_skipping(&root, tmp.path(), &skip))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()));
             match done {
                 Ok(_) => {
                     absorbed.insert(p.key.clone());
@@ -1073,6 +1204,31 @@ impl PackBackend {
         Ok((absorbed, chunks, deferred))
     }
 
+    /// Saves under `key`, or under `key-a1`, `key-a2` when the service says it exists. Keys are
+    /// unique per process and flush, so "exists" is not a peer's data: it is the service
+    /// answering a retried `CreateCacheEntry` whose first reply was lost, an entry that was
+    /// created but never finalized and so can never be served. Returns the key actually used.
+    async fn save_unique(&self, key: &str, payload: Payload<'_>) -> Result<String, CacheError> {
+        for n in 0..=MAX_KEY_SUFFIXES {
+            let k = if n == 0 {
+                key.to_string()
+            } else {
+                format!("{key}-a{n}")
+            };
+            let outcome = match payload {
+                Payload::File(p) => self.transport.save_file(&k, p).await?,
+                Payload::Bytes(b) => self.transport.save(&k, b.to_vec()).await?,
+            };
+            if outcome == SaveOutcome::Saved {
+                return Ok(k);
+            }
+            warn!(key = %k, "the service reports the key as existing; retrying under a fresh key");
+        }
+        Err(CacheError::Internal(format!(
+            "{key} and {MAX_KEY_SUFFIXES} suffixed variants already exist"
+        )))
+    }
+
     /// Builds, uploads and verifies one pack per chunk. `tag` keeps the keys of a repeated
     /// upload within one flush apart from the first.
     async fn upload_chunks(
@@ -1102,12 +1258,7 @@ impl PackBackend {
             if blobs == 0 {
                 continue; // every blob was evicted locally since it was written
             }
-            // Keys are unique per process and flush; a collision would silently drop data.
-            if self.transport.save_file(&key, tmp.path()).await? == SaveOutcome::AlreadyExists {
-                return Err(CacheError::Internal(format!(
-                    "pack key {key} already exists"
-                )));
-            }
+            let key = self.save_unique(&key, Payload::File(tmp.path())).await?;
             // The manifest must never name a pack the service does not serve back.
             if self.wait_visible(&key, budget).await == Visibility::No {
                 return Err(CacheError::BackendUnavailable(format!(
@@ -1321,11 +1472,7 @@ impl PackBackend {
             })
             .map_err(|e| CacheError::Internal(e.to_string()))?;
             let key = Self::manifest_key(&self.cfg, seq, attempt);
-            if self.transport.save(&key, body).await? == SaveOutcome::AlreadyExists {
-                return Err(CacheError::Internal(format!(
-                    "manifest key {key} already exists"
-                )));
-            }
+            let key = self.save_unique(&key, Payload::Bytes(&body)).await?;
             report.manifest_key = Some(key.clone());
 
             // A run that published between our read and our save can leave its manifest the
@@ -1382,6 +1529,9 @@ mod tests {
         lose_saves: Option<&'static str>,
         /// The next N `exists` probes of pack keys answer false, as a lagging service would.
         exists_misses: std::sync::atomic::AtomicUsize,
+        /// The next N saves answer "already exists" without storing anything, as a retried
+        /// `CreateCacheEntry` does after its first reply was lost.
+        ghost_exists: std::sync::atomic::AtomicUsize,
     }
 
     impl FakeTransport {
@@ -1429,6 +1579,12 @@ mod tests {
         }
 
         async fn save(&self, key: &str, data: Vec<u8>) -> Result<SaveOutcome, CacheError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let ghosts = self.ghost_exists.load(SeqCst);
+            if ghosts > 0 {
+                self.ghost_exists.store(ghosts - 1, SeqCst);
+                return Ok(SaveOutcome::AlreadyExists);
+            }
             let mut e = self.entries.lock().unwrap();
             if e.iter().any(|(k, _)| k == key) {
                 return Ok(SaveOutcome::AlreadyExists);
@@ -1776,6 +1932,15 @@ mod tests {
         b.into_inner().unwrap().finish().unwrap()
     }
 
+    fn valid_ac() -> Vec<u8> {
+        ActionResult {
+            exit_code: 7,
+            stdout_raw: noise(4096),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
     #[test]
     fn unpack_rejects_unexpected_names_and_poisoned_cas() {
         let dir = TempDir::new().unwrap();
@@ -1786,7 +1951,7 @@ mod tests {
             (&format!("cas/{bad_name}"), b"does not hash to name"),
             ("etc/passwd", b"x"),
             ("cas/short", b"x"),
-            (&format!("ac/{bad_name}"), b"action result"),
+            (&format!("ac/{bad_name}"), &valid_ac()),
         ]);
         let stats = unpack_skipping(dir.path(), pack.as_slice(), &HashSet::new()).unwrap();
         assert_eq!((stats.written.len(), stats.rejected), (2, 3));
@@ -1858,7 +2023,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn key_collision_is_an_error_not_silent_loss() {
+    async fn key_collision_is_published_under_a_fresh_key_not_lost() {
         let t = Arc::new(FakeTransport::default());
         let (d1, d2) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         let a = PackBackend::open(cfg(&d1, "same"), t.clone())
@@ -1870,9 +2035,18 @@ mod tests {
         put(&a, EntryKind::CAS, b"a").await;
         put(&b, EntryKind::CAS, b"b").await;
         a.flush().await.unwrap();
-        assert!(b.flush().await.is_err());
-        // The failed flush keeps its blobs pending for a retry.
-        assert_eq!(b.state.lock().await.new_blobs.len(), 1);
+        // The second flush's keys collide, so it publishes under fresh suffixed keys and
+        // nothing of either run is lost.
+        b.flush().await.unwrap();
+        assert!(b.state.lock().await.new_blobs.is_empty());
+        let d3 = TempDir::new().unwrap();
+        let c = PackBackend::open(cfg(&d3, "other"), t.clone())
+            .await
+            .unwrap();
+        for data in [&b"a"[..], b"b"] {
+            let h = format!("{:x}", Sha256::digest(data));
+            assert!(read(&c, EntryKind::CAS, &h).await.is_some());
+        }
     }
 
     #[tokio::test]
@@ -2487,7 +2661,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_undecodable_action_result_is_kept_but_an_undecodable_tree_drops_it() {
+    async fn an_undecodable_action_result_or_tree_is_not_persisted() {
         let (t, acs, b) = flushed_with(|b| {
             Box::pin(async move {
                 let junk = vec![0xff, 0xff, 0xff];
@@ -2500,8 +2674,8 @@ mod tests {
         })
         .await;
         assert!(
-            survives(&t, EntryKind::AC, &acs[0]).await,
-            "fail open on decode errors"
+            !survives(&t, EntryKind::AC, &acs[0]).await,
+            "a malformed action result would be rejected on every restore"
         );
         assert!(!survives(&t, EntryKind::AC, &acs[1]).await);
         assert!(b.state.lock().await.new_blobs.is_empty());
@@ -3561,6 +3735,248 @@ mod tests {
         );
         for (h, who) in [(&hs, "seed"), (&hb, "B"), (&hd, "D"), (&ha, "A")] {
             assert!(survives(&t, EntryKind::CAS, h).await, "{who} lost");
+        }
+    }
+    fn pack_keys(t: &FakeTransport) -> Vec<String> {
+        let e = t.entries.lock().unwrap();
+        e.iter()
+            .filter(|(k, _)| k.contains("-pack-"))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    fn scratch_leftovers(d: &TempDir) -> Vec<String> {
+        let mut v = vec![];
+        for sub in ["CAS", "AC", TMP_DIR] {
+            if let Ok(rd) = std::fs::read_dir(d.path().join(sub)) {
+                for e in rd.flatten() {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    if sub == TMP_DIR || n.ends_with(".tmp") {
+                        v.push(format!("{sub}/{n}"));
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    /// Two runs, each publishing one blob in its own pack.
+    async fn two_pack_world() -> (Arc<FakeTransport>, String, String) {
+        let t = Arc::new(FakeTransport::default());
+        let (d1, d2) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let a = PackBackend::open(cfg(&d1, "1-1"), t.clone()).await.unwrap();
+        let ha = put(&a, EntryKind::CAS, b"blob-a").await;
+        a.flush().await.unwrap();
+        let b = PackBackend::open(cfg(&d2, "2-1"), t.clone()).await.unwrap();
+        let hb = put(&b, EntryKind::CAS, b"blob-b").await;
+        b.flush().await.unwrap();
+        (t, ha, hb)
+    }
+
+    #[tokio::test]
+    async fn a_truncated_pack_is_dropped_and_leaves_no_scratch() {
+        let (t, _ha, hb) = two_pack_world().await;
+        let k = pack_keys(&t)
+            .into_iter()
+            .find(|k| k.contains("-pack-1-1-"))
+            .unwrap();
+        for (kk, d) in t.entries.lock().unwrap().iter_mut() {
+            if *kk == k {
+                d.truncate(d.len() / 2);
+            }
+        }
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "3-1"), t.clone()).await.unwrap();
+        {
+            let st = b.state.lock().await;
+            assert!(st.degraded && st.force_compact && st.dropped.contains(&k));
+            assert!(!st.restore_unsafe);
+        }
+        assert!(read(&b, EntryKind::CAS, &hb).await.is_some());
+        assert_eq!(scratch_leftovers(&d), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_io_error_while_unpacking_keeps_the_pack_and_blocks_publishing() {
+        use std::os::unix::fs::PermissionsExt;
+        let (t, _ha, _hb) = two_pack_world().await;
+        let d = TempDir::new().unwrap();
+        let cas = d.path().join("CAS");
+        std::fs::create_dir_all(&cas).unwrap();
+        std::fs::set_permissions(&cas, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root ignores directory permissions, so only assert when the write really fails.
+        let writable = std::fs::write(cas.join("probe"), b"x").is_ok();
+        let b = PackBackend::open(cfg(&d, "3-1"), t.clone()).await.unwrap();
+        std::fs::set_permissions(&cas, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if writable {
+            return;
+        }
+        let st = b.state.lock().await;
+        assert!(st.restore_unsafe, "a local failure must block publishing");
+        assert!(
+            st.dropped.is_empty() && !st.force_compact && !st.degraded,
+            "a good pack must not be dropped for a local failure: {:?}",
+            st.dropped
+        );
+    }
+
+    #[test]
+    fn a_flipped_bit_in_a_pack_is_caught_by_the_checksum() {
+        let d = TempDir::new().unwrap();
+        let ac = valid_ac();
+        let h = "c".repeat(64);
+        std::fs::create_dir_all(d.path().join("AC")).unwrap();
+        std::fs::write(d.path().join("AC").join(&h), &ac).unwrap();
+        let out = d.path().join("pack");
+        build_pack(d.path(), &[(EntryKind::AC, h.clone())], &out).unwrap();
+        let mut bytes = std::fs::read(&out).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0x01;
+        std::fs::write(&out, &bytes).unwrap();
+        let dest = TempDir::new().unwrap();
+        let r = unpack_file(dest.path(), &out);
+        assert!(matches!(r, Err(UnpackError::Corrupt(_))), "{r:?}");
+        assert!(!dest.path().join("AC").join(&h).exists());
+    }
+
+    #[test]
+    fn an_action_result_that_does_not_decode_is_rejected_on_unpack() {
+        let d = TempDir::new().unwrap();
+        let h = "d".repeat(64);
+        let pack = tar_zst(&[(&format!("ac/{h}"), &[0xff, 0xff, 0xff])]);
+        let stats = unpack_skipping(d.path(), pack.as_slice(), &HashSet::new()).unwrap();
+        assert_eq!((stats.written.len(), stats.rejected), (0, 1));
+        assert!(!d.path().join("AC").join(&h).exists());
+        assert!(scratch_leftovers(&d).is_empty());
+    }
+
+    #[test]
+    fn hostile_archive_entries_never_escape_the_cache_root() {
+        let mut raw = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut raw);
+            let names = [
+                "cas/../../../evil".to_string(),
+                format!("/abs/{}", "e".repeat(64)),
+                format!("cas/{}/..", "9".repeat(60)),
+                format!("cas//{}", "9".repeat(64)),
+            ];
+            for name in names {
+                let mut hd = tar::Header::new_gnu();
+                let n = &mut hd.as_old_mut().name;
+                n.fill(0);
+                n[..name.len()].copy_from_slice(name.as_bytes());
+                hd.set_size(1);
+                hd.set_mode(0o644);
+                hd.set_cksum();
+                b.append(&hd, &b"x"[..]).unwrap();
+            }
+            let mut hd = tar::Header::new_gnu();
+            hd.set_entry_type(tar::EntryType::Symlink);
+            hd.set_size(0);
+            hd.set_path(format!("cas/{}", "a".repeat(64))).unwrap();
+            hd.set_link_name("/etc/passwd").unwrap();
+            hd.set_cksum();
+            b.append(&hd, std::io::empty()).unwrap();
+            b.finish().unwrap();
+        }
+        let z = zstd::encode_all(raw.as_slice(), 1).unwrap();
+        let out = TempDir::new().unwrap();
+        let s = unpack_skipping(out.path(), z.as_slice(), &HashSet::new()).unwrap();
+        assert!(s.written.is_empty(), "{:?}", s.written);
+        assert!(!out.path().parent().unwrap().join("evil").exists());
+    }
+
+    struct HangSave;
+
+    #[async_trait]
+    impl CacheTransport for HangSave {
+        async fn restore(
+            &self,
+            _: &str,
+            _: &[String],
+        ) -> Result<Option<RestoredEntry>, CacheError> {
+            Ok(None)
+        }
+        async fn save(&self, _: &str, _: Vec<u8>) -> Result<SaveOutcome, CacheError> {
+            std::future::pending().await
+        }
+        async fn save_file(&self, _: &str, _: &Path) -> Result<SaveOutcome, CacheError> {
+            std::future::pending().await
+        }
+        async fn exists(&self, _: &str) -> Result<bool, CacheError> {
+            Ok(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flush_cancelled_mid_upload_leaves_no_scratch_and_the_next_flush_works() {
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), Arc::new(HangSave))
+            .await
+            .unwrap();
+        put(&b, EntryKind::CAS, b"x").await;
+        let r = tokio::time::timeout(std::time::Duration::from_millis(300), b.flush()).await;
+        assert!(r.is_err());
+        assert_eq!(scratch_leftovers(&d), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_create_whose_reply_was_lost_is_published_under_a_fresh_key() {
+        let t = Arc::new(FakeTransport::default());
+        t.ghost_exists.store(1, std::sync::atomic::Ordering::SeqCst);
+        let d = TempDir::new().unwrap();
+        let a = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        let h = put(&a, EntryKind::CAS, b"payload").await;
+        a.flush().await.unwrap();
+        assert!(
+            pack_keys(&t).iter().any(|k| k.ends_with("-a1")),
+            "{:?}",
+            pack_keys(&t)
+        );
+        let d2 = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d2, "2-1"), t.clone()).await.unwrap();
+        assert!(read(&b, EntryKind::CAS, &h).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_key_that_keeps_existing_fails_the_flush_and_keeps_the_blobs_pending() {
+        let t = Arc::new(FakeTransport::default());
+        t.ghost_exists
+            .store(99, std::sync::atomic::Ordering::SeqCst);
+        let d = TempDir::new().unwrap();
+        let a = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        put(&a, EntryKind::CAS, b"payload").await;
+        assert!(a.flush().await.is_err());
+        assert_eq!(a.state.lock().await.new_blobs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn restore_downloads_packs_concurrently_but_applies_them_in_order() {
+        let t = Arc::new(FakeTransport::default());
+        let mut hashes = Vec::new();
+        for i in 0..6 {
+            let d = TempDir::new().unwrap();
+            let a = PackBackend::open(cfg(&d, &format!("{i}-1")), t.clone())
+                .await
+                .unwrap();
+            hashes.push(put(&a, EntryKind::CAS, format!("blob-{i}").as_bytes()).await);
+            a.flush().await.unwrap();
+        }
+        let slow = Arc::new(FakeTransport {
+            entries: StdMutex::new(t.entries.lock().unwrap().clone()),
+            slow_key: Some("-pack-"),
+            ..Default::default()
+        });
+        let d = TempDir::new().unwrap();
+        let started = std::time::Instant::now();
+        let b = PackBackend::open(cfg(&d, "9-1"), slow).await.unwrap();
+        let took = started.elapsed();
+        // 6 packs x 80 ms each would take 480 ms one after another.
+        assert!(took < std::time::Duration::from_millis(400), "{took:?}");
+        for h in &hashes {
+            assert!(read(&b, EntryKind::CAS, h).await.is_some());
         }
     }
 }

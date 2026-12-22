@@ -80,8 +80,10 @@ and signed storage URLs are never logged. See [SECURITY.md](SECURITY.md).
   packs (they become garbage until evicted). Give concurrent jobs (matrix legs) distinct
   `prefix` values, or let only one of them upload.
 - Memory and disk: packs are streamed (tar, zstd, 32 MiB upload blocks, four in flight), so memory
-  does not grow with `max_pack_bytes` or `max_blob_bytes`. Scratch disk holds up to four
-  downloaded packs on restore, or one pack being built. A blob larger than `max_pack_bytes`
+  does not grow with `max_pack_bytes` or `max_blob_bytes`. Peak scratch disk under `<root>/.pack-tmp`: one pack being built on flush (plus the store
+  itself), and on restore up to four downloaded packs, at most about 1 GiB of uncompressed pack
+  size in flight (one pack is always allowed, so a 2 GiB blob alone can use a few GiB). With
+  `max_blob_bytes` near 2 GiB on a ~14 GB runner, budget the store plus roughly 2 to 3 packs. A blob larger than `max_pack_bytes`
   becomes its own pack.
 - Each compaction (every `max_packs` packs) leaves the old packs and manifests in the
   repository budget until GitHub evicts them.
