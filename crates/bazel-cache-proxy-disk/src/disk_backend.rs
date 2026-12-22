@@ -77,8 +77,13 @@ impl DiskBackend {
                             kind,
                             path.file_name().unwrap_or_default().to_string_lossy()
                         );
-                        lru.put(key, size);
                         total_size += size;
+                        // Beyond capacity the oldest key is dropped: delete its file so it
+                        // is neither immortal nor counted against `max_size`.
+                        if let Some((old_key, old_size)) = lru.push(key, size) {
+                            let _ = tokio::fs::remove_file(root.join(&old_key)).await;
+                            total_size -= old_size;
+                        }
                     }
                 }
             }
@@ -107,6 +112,11 @@ impl DiskBackend {
 
     fn lru_key(kind: EntryKind, hash: &str) -> String {
         format!("{}/{hash}", kind.path_segment())
+    }
+
+    /// Number of entries the LRU tracks (equals the file count at quiescence).
+    pub async fn tracked_entries(&self) -> usize {
+        self.lru.lock().await.len()
     }
 
     pub fn current_size(&self) -> u64 {
@@ -174,14 +184,8 @@ impl StorageBackend for DiskBackend {
         };
 
         // Replacing an entry frees its old bytes, so only the growth needs room.
-        let replaced = self
-            .lru
-            .lock()
-            .await
-            .peek(&Self::lru_key(kind, hash))
-            .copied()
-            .unwrap_or(0);
-        let needed = needed.saturating_sub(replaced);
+        let key = Self::lru_key(kind, hash);
+        let replaced = self.lru.lock().await.peek(&key).copied().unwrap_or(0);
 
         // Evict if needed
         evict_to_fit(
@@ -189,6 +193,7 @@ impl StorageBackend for DiskBackend {
             &self.current_size,
             self.max_size,
             needed,
+            (&key, replaced),
             &self.root,
         )
         .await?;
@@ -248,28 +253,23 @@ impl StorageBackend for DiskBackend {
         };
         match verified {
             Ok(()) => {
-                tokio::fs::rename(&tmp_path, &final_path)
-                    .await
-                    .map_err(|e| CacheError::Io(e.to_string()))?;
-                tmp.disarm();
                 let actual_size = actual_written as u64;
                 let key = Self::lru_key(kind, hash);
-                let pushed = self.lru.lock().await.push(key.clone(), actual_size);
+                // Rename and LRU push happen under one lock with no await between them, so a
+                // concurrent evict/delete never sees the file without its entry (or vice versa)
+                // and a cancelled put cannot leave a live file untracked.
+                let mut lru = self.lru.lock().await;
+                std::fs::rename(&tmp_path, &final_path)
+                    .map_err(|e| CacheError::Io(e.to_string()))?;
+                tmp.disarm();
+                let pushed = lru.push(key.clone(), actual_size);
                 self.current_size.fetch_add(actual_size, Ordering::Relaxed);
-                match pushed {
-                    // Replacing an existing entry must not count its bytes twice.
-                    Some((k, old)) if k == key => {
-                        self.current_size.fetch_sub(old, Ordering::Relaxed);
+                if let Some((k, old)) = pushed {
+                    self.current_size.fetch_sub(old, Ordering::Relaxed);
+                    if k != key {
+                        // LRU at capacity: the dropped entry's file must go too.
+                        let _ = std::fs::remove_file(self.root.join(&k));
                     }
-                    // At LRU capacity the oldest key is dropped; its file must go too.
-                    Some((k, old)) => {
-                        self.current_size.fetch_sub(old, Ordering::Relaxed);
-                        let path = self
-                            .root
-                            .join(k.replace('/', std::path::MAIN_SEPARATOR_STR));
-                        let _ = tokio::fs::remove_file(path).await;
-                    }
-                    None => {}
                 }
                 Ok(())
             }
@@ -279,18 +279,18 @@ impl StorageBackend for DiskBackend {
 
     async fn delete(&self, kind: EntryKind, hash: &str) -> Result<(), CacheError> {
         let path = self.entry_path(kind, hash);
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => {
-                let key = Self::lru_key(kind, hash);
-                let mut lru = self.lru.lock().await;
-                if let Some(size) = lru.pop(&key) {
-                    self.current_size.fetch_sub(size, Ordering::Relaxed);
-                }
-                Ok(())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(CacheError::Io(e.to_string())),
+        let key = Self::lru_key(kind, hash);
+        // Unlink and untrack under the lock so a racing put cannot land between them.
+        let mut lru = self.lru.lock().await;
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(CacheError::Io(e.to_string())),
         }
+        if let Some(size) = lru.pop(&key) {
+            self.current_size.fetch_sub(size, Ordering::Relaxed);
+        }
+        Ok(())
     }
 }
 
