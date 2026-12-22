@@ -203,8 +203,10 @@ assert_build_ok() { # label
   assert_ge "$(bep_tests_passed "$1")" 24 "bazel $1 passing tests"
 }
 assert_no_breaker() { # label: the circuit breaker must not have disabled the remote cache
-  if grep -Eiq 'circuit.?breaker|remote cache.*(disabled|trip)' "$work/bazel-$1.log"; then
-    fail "bazel $1: the remote circuit breaker tripped: $(grep -Ei 'circuit|disabled' "$work/bazel-$1.log" | head -3)"
+  # Bazel 9.3.1 prints "Remote Cache: Call not executed due to a high failure rate." once it trips
+  # (checked against a build whose cache address refuses connections).
+  if grep -Eiq 'high failure rate|circuit.?breaker' "$work/bazel-$1.log"; then
+    fail "bazel $1: the remote circuit breaker tripped: $(grep -Ei 'high failure rate|circuit' "$work/bazel-$1.log" | head -3)"
   fi
   pass "bazel $1: circuit breaker did not trip"
 }
