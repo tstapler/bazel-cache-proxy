@@ -89,7 +89,10 @@ async fn main() {
                 std::process::exit(1);
             });
 
-            let backend = factory::build_backend(&cfg.backend).await;
+            let backend: Arc<dyn bazel_cache_proxy_core::StorageBackend> =
+                Arc::new(bazel_cache_proxy_core::stats::InstrumentedBackend::new(
+                    factory::build_backend(&cfg.backend).await,
+                ));
 
             // Initialize Prometheus metrics recorder and get a handle for the scrape endpoint
             let prom_handle = metrics_exporter_prometheus::PrometheusBuilder::new()
@@ -132,7 +135,10 @@ async fn main() {
 
             // Servers stop on SIGTERM/Ctrl-C; publish pending writes before exiting.
             let bound = std::time::Duration::from_secs(cfg.shutdown_flush_timeout_secs);
-            match bounded_flush(backend.flush(), bound).await {
+            let flushed = bounded_flush(backend.flush(), bound).await;
+            // Logged even when the flush failed: the hit rate is still the useful part.
+            tracing::info!("{}", bazel_cache_proxy_core::stats::global().log_line());
+            match flushed {
                 Ok(report) => tracing::info!(?report, "flushed cache on shutdown"),
                 Err(e) => {
                     tracing::error!("flush on shutdown failed: {e}");

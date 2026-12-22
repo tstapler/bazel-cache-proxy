@@ -16,6 +16,7 @@ pub struct DiskBackend {
     max_size: u64,
     current_size: Arc<AtomicU64>,
     lru: Arc<Mutex<LruCache<String, u64>>>,
+    tmp_seq: AtomicU64,
 }
 
 impl DiskBackend {
@@ -62,6 +63,7 @@ impl DiskBackend {
             max_size: max_size_bytes,
             current_size: Arc::new(AtomicU64::new(total_size)),
             lru: Arc::new(Mutex::new(lru)),
+            tmp_seq: AtomicU64::new(0),
         })
     }
 
@@ -69,10 +71,12 @@ impl DiskBackend {
         self.root.join(kind.path_segment()).join(hash)
     }
 
+    /// Unique per call: concurrent writers of the same hash must not share a temp file.
     fn tmp_path(&self, kind: EntryKind, hash: &str) -> PathBuf {
+        let n = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
         self.root
             .join(kind.path_segment())
-            .join(format!("{hash}.tmp"))
+            .join(format!("{hash}.{n}.tmp"))
     }
 
     fn lru_key(kind: EntryKind, hash: &str) -> String {
@@ -213,7 +217,10 @@ impl StorageBackend for DiskBackend {
                 let actual_size = actual_written as u64;
                 let key = Self::lru_key(kind, hash);
                 let mut lru = self.lru.lock().await;
-                lru.put(key, actual_size);
+                // Replacing an existing entry must not count its bytes twice.
+                if let Some(old) = lru.put(key, actual_size) {
+                    self.current_size.fetch_sub(old, Ordering::Relaxed);
+                }
                 self.current_size.fetch_add(actual_size, Ordering::Relaxed);
                 Ok(())
             }
@@ -475,5 +482,23 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CacheError::SizeMismatch { .. }));
+    }
+
+    #[tokio::test]
+    async fn concurrent_puts_of_the_same_blob_all_succeed() {
+        let (backend, _dir) = make_backend(1024 * 1024).await;
+        let backend = std::sync::Arc::new(backend);
+        let data = vec![7u8; 100_000];
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let (b, d) = (backend.clone(), data.clone());
+            tasks.push(tokio::spawn(async move {
+                put_bytes(&b, EntryKind::CAS, &d).await
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(backend.current_size(), data.len() as u64);
     }
 }

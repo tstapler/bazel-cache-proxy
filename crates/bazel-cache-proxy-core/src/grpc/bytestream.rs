@@ -65,15 +65,21 @@ impl ByteStream for ByteStreamService {
             .ok_or_else(|| Status::not_found("blob not found"))?;
 
         if req.read_offset > 0 {
-            let mut skip = vec![0u8; req.read_offset as usize];
-            reader
-                .read_exact(&mut skip)
-                .await
-                .map_err(|e| Status::internal(e.to_string()))?;
+            // Discard without buffering the prefix (the offset is client-controlled).
+            let skipped = tokio::io::copy(
+                &mut (&mut reader).take(req.read_offset as u64),
+                &mut tokio::io::sink(),
+            )
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+            if skipped < req.read_offset as u64 {
+                return Err(Status::out_of_range("read_offset past end of blob"));
+            }
         }
 
         let (tx, rx) = mpsc::channel(32);
         let read_limit = req.read_limit;
+        let chunk_size = (parsed.size.max(1) as usize).min(READ_CHUNK_SIZE);
 
         tokio::spawn(async move {
             let mut remaining = if read_limit > 0 {
@@ -81,7 +87,8 @@ impl ByteStream for ByteStreamService {
             } else {
                 usize::MAX
             };
-            let mut buf = vec![0u8; READ_CHUNK_SIZE];
+            // Small blobs should not pay for a 1 MiB scratch buffer.
+            let mut buf = vec![0u8; chunk_size];
             loop {
                 if remaining == 0 {
                     break;

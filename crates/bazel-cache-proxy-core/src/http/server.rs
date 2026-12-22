@@ -58,6 +58,7 @@ pub fn build_router_with_metrics(
         .route("/cache/cas/{hash}", get(handlers::get_cache))
         .route("/cache/ac/{hash}", head(handlers::head_cache))
         .route("/cache/ac/{hash}", get(handlers::get_cache))
+        .route("/admin/stats", get(handlers::stats))
         .route("/healthz", get(health::healthz))
         .route("/readyz", get(health::readyz))
         .merge(put_routes)

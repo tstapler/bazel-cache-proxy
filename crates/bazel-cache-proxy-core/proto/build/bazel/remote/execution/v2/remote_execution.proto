@@ -34,16 +34,24 @@ message OutputFile {
   Digest digest = 2;
   bool is_executable = 4;
   bytes contents = 5;
+  // Upstream: NodeProperties. Opaque bytes (same wire type, `optional` keeps presence of an
+  // empty message) so the vendored subset stays import-free; stored and returned untouched.
+  optional bytes node_properties = 7;
 }
 
 message OutputDirectory {
   string path = 1;
   Digest tree_digest = 3;
+  bool is_topologically_sorted = 4;
+  Digest root_directory_digest = 5;
 }
 
 message OutputSymlink {
   string path = 1;
   string target = 2;
+  // Upstream: NodeProperties. Opaque bytes (same wire type, `optional` keeps presence of an
+  // empty message) so the vendored subset stays import-free; stored and returned untouched.
+  optional bytes node_properties = 4;
 }
 
 // Capabilities messages
@@ -126,12 +134,18 @@ message Directory {
   repeated FileNode files = 1;
   repeated DirectoryNode directories = 2;
   repeated SymlinkNode symlinks = 3;
+  // Upstream: NodeProperties. Opaque bytes (same wire type, `optional` keeps presence of an
+  // empty message) so the vendored subset stays import-free; stored and returned untouched.
+  optional bytes node_properties = 5;
 }
 
 message FileNode {
   string name = 1;
   Digest digest = 2;
   bool is_executable = 4;
+  // Upstream: NodeProperties. Opaque bytes (same wire type, `optional` keeps presence of an
+  // empty message) so the vendored subset stays import-free; stored and returned untouched.
+  optional bytes node_properties = 6;
 }
 
 message DirectoryNode {
@@ -142,6 +156,9 @@ message DirectoryNode {
 message SymlinkNode {
   string name = 1;
   string target = 2;
+  // Upstream: NodeProperties. Opaque bytes (same wire type, `optional` keeps presence of an
+  // empty message) so the vendored subset stays import-free; stored and returned untouched.
+  optional bytes node_properties = 4;
 }
 
 // ActionCache messages
