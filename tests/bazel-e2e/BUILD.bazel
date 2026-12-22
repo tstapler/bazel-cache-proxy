@@ -1,0 +1,101 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# A synthetic ~200-action graph shaped like a CI build: many small leaf actions, fan-in
+# aggregates, test actions, and two outputs larger than the proxy's pack and block sizes.
+# Everything is deterministic, so a second build of the same tree must be answered by the cache.
+
+LEAVES = 150
+GROUP = 10
+TESTS = 24
+
+[
+    genrule(
+        name = "leaf_%d" % i,
+        outs = ["leaf_%d.txt" % i],
+        cmd = "echo leaf-%d > $@ && head -c 2048 /dev/zero | tr '\\0' 'x' >> $@ && echo >> $@" % i,
+    )
+    for i in range(LEAVES)
+]
+
+[
+    genrule(
+        name = "group_%d" % g,
+        srcs = [":leaf_%d" % i for i in range(g * GROUP, (g + 1) * GROUP)],
+        outs = ["group_%d.txt" % g],
+        cmd = "cat $(SRCS) > $@",
+    )
+    for g in range(LEAVES // GROUP)
+]
+
+genrule(
+    name = "all_groups",
+    srcs = [":group_%d" % g for g in range(LEAVES // GROUP)],
+    outs = ["all_groups.txt"],
+    cmd = "cat $(SRCS) > $@",
+)
+
+# Changing salt.txt re-executes these and everything above them, nothing else.
+[
+    genrule(
+        name = "salted_%d" % i,
+        srcs = ["salt.txt", ":leaf_%d" % i],
+        outs = ["salted_%d.txt" % i],
+        cmd = "cat $(SRCS) > $@",
+    )
+    for i in range(10)
+]
+
+genrule(
+    name = "salted",
+    srcs = [":salted_%d" % i for i in range(10)],
+    outs = ["salted.txt"],
+    cmd = "cat $(SRCS) > $@",
+)
+
+[
+    sh_test(
+        name = "check_%d" % t,
+        srcs = ["check.sh"],
+        args = ["$(rootpath :group_%d)" % (t % (LEAVES // GROUP))],
+        data = [":group_%d" % (t % (LEAVES // GROUP))],
+        size = "small",
+    )
+    for t in range(TESTS)
+]
+
+# AES-CTR keystream: incompressible and identical on every run, so a cache hit is byte-checkable.
+BLOB = "head -c %d /dev/zero | openssl enc -aes-256-ctr -K $$(echo -n %s | openssl dgst -sha256 -r | cut -c1-64) -iv 00000000000000000000000000000000 -nosalt > $@"
+
+genrule(
+    name = "blob_40m",
+    outs = ["blob_40m.bin"],
+    cmd = BLOB % (40 * 1024 * 1024, "blob-40m"),
+)
+
+genrule(
+    name = "blob_300m",
+    outs = ["blob_300m.bin"],
+    cmd = BLOB % (300 * 1024 * 1024, "blob-300m"),
+)
+
+# Medium blobs: with a 1 MiB max_pack_bytes each becomes its own pack, giving flush-failure and
+# pack-loss scenarios several packs to lose.
+[
+    genrule(
+        name = "mid_%d" % i,
+        outs = ["mid_%d.bin" % i],
+        cmd = BLOB % (3 * 1024 * 1024, "blob-mid-%d" % i),
+    )
+    for i in range(6)
+]
+
+# What a CI job asks for: the whole graph plus its tests.
+filegroup(
+    name = "everything",
+    srcs = [
+        ":all_groups",
+        ":salted",
+        ":blob_40m",
+        ":blob_300m",
+    ] + [":mid_%d" % i for i in range(6)],
+)

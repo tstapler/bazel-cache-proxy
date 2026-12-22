@@ -380,6 +380,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bazel-cache-proxy-e2e"
+version = "0.1.0"
+dependencies = [
+ "axum 0.8.9",
+ "bytes",
+ "futures",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "bazel-cache-proxy-gcs"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,5 @@
+# Flags every scenario shares; the cache flags are added per scenario by scripts/e2e/lib.sh.
+common --enable_bzlmod
+build --incompatible_strict_action_env
+build --noshow_progress --color=no --curses=no
+build --test_output=errors
