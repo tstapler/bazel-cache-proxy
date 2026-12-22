@@ -59,5 +59,27 @@ file that is unpacked entry by entry (CAS digests are verified while copying). T
 directory `<root>/.pack-tmp` is emptied on startup. This is why `max_blob_bytes` may go up to
 2 GiB; the remaining cost is scratch disk, not RAM.
 
-What is not verified: only wiremock fakes exercise the Azure semantics here, not the real
-service.
+Bounds and failure handling:
+
+- The client has no whole-request timeout and `read_timeout` applies to the download client only:
+  it also bounds the wait for response headers, which for an upload includes sending the body.
+- One entry's upload has a 30 minute deadline across blocks and retries; a 403 logs that the
+  signed URL may have expired. Cancelling the flush cancels the upload at its next await; a pack
+  build already running in `spawn_blocking` cannot be cancelled, so `main` ends the runtime with
+  a 5 s `shutdown_timeout`.
+- Packs are written with a zstd checksum, and entries are staged and made visible only after the
+  whole stream verified. An AC entry must decode as an `ActionResult` (the persist side drops
+  ones that do not), and entries above 64 MiB (AC) or 2 GiB (CAS) are rejected.
+- Only a corrupt archive drops a pack from the chain. A local I/O error while unpacking (disk
+  full, permissions) keeps the pack listed and blocks publishing for that run.
+- A retried `CreateCacheEntry` whose first reply was lost answers "exists" for an entry that was
+  never finalized; the save is repeated under `key-a1`, `key-a2` before failing the flush.
+- A 404 or 410 on the signed download URL counts as a missing pack (dropped from the chain),
+  not as a transient error.
+- Restore downloads run in spawned tasks (up to four, and at most about 1 GiB of uncompressed pack
+  size in flight) while earlier packs unpack, applied in manifest order. Measured with a fake
+  transport that delays each fetch by 400 ms, 8 packs of 24 MiB, release build: 985 ms before,
+  916 ms after; the gain is small because unpack, not the network, dominates that setup.
+
+The `gha-cache-proof` workflow's `large-blob` job runs 300 MiB and 1 GiB incompressible blobs
+through the real service (cold, then warm on a fresh runner with a sha256 check).
