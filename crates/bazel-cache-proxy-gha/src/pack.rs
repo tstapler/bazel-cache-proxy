@@ -39,7 +39,7 @@ use crate::transport::{CacheTransport, RestoredEntry, SaveOutcome};
 const MANIFEST_SCHEMA: u32 = 1;
 const RESTORE_CONCURRENCY: usize = 4;
 /// Restore starts another download only while the packs in flight total at most this many
-/// (uncompressed) bytes, bounding scratch disk; one pack is always allowed.
+/// (compressed, as `PackRef::bytes`) bytes, bounding scratch disk; one pack is always allowed.
 const RESTORE_WINDOW_BYTES: u64 = 1 << 30;
 /// Packs are built into and uploaded from a temp file in blocks, and restored the same way, so
 /// memory no longer scales with the blob; this bounds the temp disk and the upload time.
@@ -491,7 +491,13 @@ fn unpack_skipping<R: Read>(
     keep_local_ac: &HashSet<String>,
 ) -> Result<UnpackStats, UnpackError> {
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let result = unpack_staged(root, data, keep_local_ac, &mut staged);
+    // Staged under the scratch dir (swept on open) with one file per entry, so a repeated
+    // entry name or an early error leaves nothing among the cache's own files.
+    let stage = root
+        .join(TMP_DIR)
+        .join(format!("u-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&stage).map_err(UnpackError::Local)?;
+    let result = unpack_staged(root, &stage, data, keep_local_ac, &mut staged);
     // Entries become visible only once the whole stream (checksum included) verified.
     let result = result.and_then(|stats| {
         for (tmp, dest) in &staged {
@@ -499,16 +505,13 @@ fn unpack_skipping<R: Read>(
         }
         Ok(stats)
     });
-    if result.is_err() {
-        for (tmp, _) in &staged {
-            let _ = std::fs::remove_file(tmp);
-        }
-    }
+    let _ = std::fs::remove_dir_all(&stage);
     result
 }
 
 fn unpack_staged<R: Read>(
     root: &Path,
+    stage: &Path,
     data: R,
     keep_local_ac: &HashSet<String>,
     staged: &mut Vec<(PathBuf, PathBuf)>,
@@ -550,7 +553,7 @@ fn unpack_staged<R: Read>(
         }
         let dir = root.join(kind.path_segment());
         std::fs::create_dir_all(&dir).map_err(Local)?;
-        let tmp = dir.join(format!("{hash}.tmp"));
+        let tmp = stage.join(staged.len().to_string());
         // Streamed through a fixed buffer: an entry can be a gigabyte.
         let digest = match copy_hashed(&mut entry, &tmp) {
             Ok(d) => d,
@@ -879,7 +882,12 @@ fn triage_ac(judge: &Judge, blobs: Blobs) -> (Blobs, Blobs) {
             kept.push(b);
             continue;
         }
-        let Ok(bytes) = std::fs::read(judge.root.join(b.0.path_segment()).join(&b.1)) else {
+        let path = judge.root.join(b.0.path_segment()).join(&b.1);
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > TREE_READ_CAP) {
+            dropped += 1; // unpack would reject it, so never publish it
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
             continue; // evicted since listing
         };
         match judge.verdict(&bytes) {
@@ -3993,5 +4001,45 @@ mod tests {
         for h in &hashes {
             assert!(read(&b, EntryKind::CAS, h).await.is_some());
         }
+    }
+    #[test]
+    fn a_pack_naming_one_entry_twice_unpacks_without_leaving_staging_files() {
+        let d = TempDir::new().unwrap();
+        let h = "e".repeat(64);
+        let pack = tar_zst(&[
+            (&format!("ac/{h}"), &valid_ac()),
+            (&format!("ac/{h}"), &valid_ac()),
+        ]);
+        let stats = unpack_skipping(d.path(), pack.as_slice(), &HashSet::new()).unwrap();
+        assert_eq!(stats.rejected, 0);
+        assert!(d.path().join("AC").join(&h).exists());
+        assert!(
+            scratch_leftovers(&d).is_empty(),
+            "{:?}",
+            scratch_leftovers(&d)
+        );
+    }
+
+    #[test]
+    fn a_failed_unpack_leaves_no_staging_files() {
+        let d = TempDir::new().unwrap();
+        let mut pack = tar_zst(&[(&format!("ac/{}", "f".repeat(64)), &valid_ac())]);
+        pack.truncate(pack.len() / 2);
+        assert!(unpack_skipping(d.path(), pack.as_slice(), &HashSet::new()).is_err());
+        assert!(scratch_leftovers(&d).is_empty());
+        assert!(!d.path().join("AC").join("f".repeat(64)).exists());
+    }
+
+    #[test]
+    fn an_action_result_above_the_read_cap_is_dropped_not_read() {
+        let d = TempDir::new().unwrap();
+        let h = "a".repeat(64);
+        std::fs::create_dir_all(d.path().join("AC")).unwrap();
+        let f = std::fs::File::create(d.path().join("AC").join(&h)).unwrap();
+        f.set_len(TREE_READ_CAP + 1).unwrap(); // sparse
+        let persisted = HashSet::new();
+        let j = judge(&d, 1 << 20, &persisted);
+        let (kept, deferred) = triage_ac(&j, vec![(EntryKind::AC, h)]);
+        assert!(kept.is_empty() && deferred.is_empty());
     }
 }

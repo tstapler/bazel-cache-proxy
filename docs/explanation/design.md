@@ -76,7 +76,7 @@ Bounds and failure handling:
   never finalized; the save is repeated under `key-a1`, `key-a2` before failing the flush.
 - A 404 or 410 on the signed download URL counts as a missing pack (dropped from the chain),
   not as a transient error.
-- Restore downloads run in spawned tasks (up to four, and at most about 1 GiB of uncompressed pack
+- Restore downloads run in spawned tasks (up to four, and at most about 1 GiB of compressed pack
   size in flight) while earlier packs unpack, applied in manifest order. Measured with a fake
   transport that delays each fetch by 400 ms, 8 packs of 24 MiB, release build: 985 ms before,
   916 ms after; the gain is small because unpack, not the network, dominates that setup.

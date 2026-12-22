@@ -35,7 +35,11 @@ RUST_LOG=info "$proxy_bin" serve --config "$work/config.toml" >"$work/proxy.log"
 proxy_pid=$!
 trap 'kill "$proxy_pid" 2>/dev/null || true' EXIT
 # Restoring 1.3 GB of packs happens before the server listens.
-for _ in $(seq 4500); do curl -fsS http://127.0.0.1:9090/healthz >/dev/null 2>&1 && break; sleep 0.2; done
+for _ in $(seq 4500); do
+  kill -0 "$proxy_pid" 2>/dev/null || break
+  curl -fsS http://127.0.0.1:9090/healthz >/dev/null 2>&1 && break
+  sleep 0.2
+done
 curl -fsS http://127.0.0.1:9090/healthz >/dev/null 2>&1 || { echo "proxy not healthy:" >&2; cat "$work/proxy.log" >&2; exit 1; }
 
 fail() { echo "FAIL: $*" >&2; echo "--- proxy log ---" >&2; cat "$work/proxy.log" >&2; exit 1; }

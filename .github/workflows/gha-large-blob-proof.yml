@@ -1,0 +1,86 @@
+name: GHA large-blob proof
+
+# Pushes 300 MiB and 1 GiB incompressible blobs through the proxy into the real GitHub Actions
+# cache (cold, then warm on a fresh runner with a sha256 check). Each run saves ~1.3 GiB under a
+# never-reused prefix, so it runs only on demand, weekly, or when the code or script it covers
+# changes, and deletes its entries afterwards.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 5 * * 1'
+  pull_request:
+    paths:
+      - 'scripts/gha-large-blob-proof.sh'
+      - '.github/workflows/gha-large-blob-proof.yml'
+      - 'crates/bazel-cache-proxy-gha/src/pack.rs'
+      - 'crates/bazel-cache-proxy-gha/src/transport.rs'
+      - 'crates/bazel-cache-proxy-gha/src/client.rs'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gha-large-blob-proof-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PREFIX: lb-${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --release -p bazel-cache-proxy
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: proxy
+          path: target/release/bazel-cache-proxy
+          if-no-files-found: error
+
+  # Settles what only the real service can: blocks, block list, x-ms-version and the finalize
+  # size are accepted for entries far above the single-shot size, and a fresh runner gets the
+  # same bytes back. Incompressible blobs of 300 MiB and 1 GiB, each persisted as its own pack.
+  large-blob:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      max-parallel: 1
+      matrix:
+        phase: [cold, warm]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: proxy
+          path: bin
+      - run: chmod +x bin/bazel-cache-proxy
+      - uses: crazy-max/ghaction-github-runtime@3cb05d89e1f492524af3d41a1c98c83bc3025124 # v3
+      - name: Large blobs through the proxy (${{ matrix.phase }})
+        env:
+          PHASE: ${{ matrix.phase }}
+        run: scripts/gha-large-blob-proof.sh "$PHASE" bin/bazel-cache-proxy "$PREFIX"
+
+  cleanup:
+    needs: [build, large-blob]
+    if: always() && needs.build.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    steps:
+      - name: Delete this run's cache entries
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh cache list --key "$PREFIX" --limit 100 --json key --jq '.[].key' \
+            | xargs -r -n1 gh cache delete
