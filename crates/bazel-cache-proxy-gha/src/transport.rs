@@ -1,18 +1,20 @@
 //! Whole-entry save/restore against the GitHub Actions cache service.
 //!
-//! Entries above [`Tuning::single_shot_max`] are uploaded the way `actions/toolkit` does it
-//! (`uploadCacheArchiveSDK` hands the signed URL to the Azure SDK's `BlockBlobClient.uploadFile`
-//! with 32 MiB blocks, concurrency 4 and a 128 MiB single-shot threshold): `Put Block` for each
-//! block, then one `Put Block List` committing them in order. Sources:
+//! Entries above [`Tuning::single_shot_max`] are uploaded in blocks, as `actions/toolkit` does:
+//! `uploadCacheArchiveSDK` hands the signed URL to the Azure SDK's `BlockBlobClient.uploadFile`
+//! (32 MiB blocks and concurrency 4 by default, 128 MiB single-shot threshold; this crate uses
+//! 32 MiB for both the block and the single-shot size). `Put Block` is sent for each block, then
+//! one `Put Block List` commits them in order. Sources:
 //! <https://github.com/actions/toolkit/blob/ae29a2751b6d0fe32eae88ebb45b35cad5d9769f/packages/cache/src/internal/uploadUtils.ts#L132>
 //! and the defaults in `packages/cache/src/options.ts` (same commit); the Azure operations are
 //! documented at <https://learn.microsoft.com/rest/api/storageservices/put-block> and
 //! `.../put-block-list`. Block ids must be base64 and equal-length within a blob, a blob has at
-//! most 50,000 blocks, and the 4000 MiB block / 5000 MiB single-shot limits need
-//! `x-ms-version >= 2019-12-12`, so the version header is always sent.
+//! most 50,000 blocks, and the larger block / single-shot limits need `x-ms-version >=
+//! 2019-12-12`, so the version header is always sent. Whether the live cache service accepts
+//! exactly this request shape is exercised by the `gha-cache-proof` workflow's large-blob job.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -98,6 +100,9 @@ pub struct Tuning {
     pub attempts: u32,
     /// Backoff before retry `n` is `retry_base * 2^(n-1)`.
     pub retry_base: Duration,
+    /// Wall-clock budget for one entry's upload (all blocks, retries and the commit); a stuck
+    /// or slow link fails the save instead of outliving the caller's own deadline.
+    pub deadline: Duration,
 }
 
 impl Default for Tuning {
@@ -108,6 +113,7 @@ impl Default for Tuning {
             concurrency: 4,
             attempts: 4,
             retry_base: Duration::from_millis(500),
+            deadline: Duration::from_secs(30 * 60),
         }
     }
 }
@@ -282,28 +288,46 @@ enum Dest<'a> {
 
 impl GhaTransport {
     /// Sends the request built by `build` up to `tuning.attempts` times; transport errors,
-    /// timeouts, 408, 429 and 5xx are retried, any other failure status ends it.
+    /// timeouts, 408, 429 and 5xx are retried, any other failure status ends it. Every attempt
+    /// is bounded by the size-scaled timeout for `len` bytes and by what is left of the deadline.
     async fn send_retrying(
         &self,
         what: &str,
+        len: u64,
+        started: Instant,
         build: impl Fn() -> reqwest::RequestBuilder,
     ) -> Result<(), CacheError> {
+        let deadline = started + self.tuning.deadline;
         let mut last = CacheError::BackendUnavailable(format!("{what}: no attempts made"));
         for attempt in 0..self.tuning.attempts.max(1) {
             if attempt > 0 {
                 tokio::time::sleep(self.tuning.retry_base * (1u32 << (attempt - 1).min(16))).await;
             }
-            match build().send().await {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(CacheError::BackendUnavailable(format!(
+                    "{what}: upload deadline of {}s exceeded after {}s",
+                    self.tuning.deadline.as_secs(),
+                    started.elapsed().as_secs()
+                )));
+            };
+            match build()
+                .timeout(transfer_timeout(len).min(left))
+                .send()
+                .await
+            {
                 Err(e) => last = CacheError::BackendUnavailable(format!("{what}: {}", scrub(e))),
                 Ok(r) if r.status().is_success() => return Ok(()),
                 Ok(r) if retryable(r.status()) => {
                     last = CacheError::BackendUnavailable(format!("{what}: HTTP {}", r.status()));
                 }
                 Ok(r) => {
-                    return Err(CacheError::BackendUnavailable(format!(
-                        "{what}: HTTP {}",
-                        r.status()
-                    )))
+                    if r.status().as_u16() == 403 {
+                        tracing::warn!(
+                            "{what}: HTTP 403 after {}s; the signed upload URL may have expired",
+                            started.elapsed().as_secs()
+                        );
+                    }
+                    return Err(CacheError::Internal(format!("{what}: HTTP {}", r.status())));
                 }
             }
         }
@@ -315,16 +339,20 @@ impl GhaTransport {
             .http
             .put(url)
             .header("x-ms-version", AZURE_VERSION)
-            .timeout(transfer_timeout(body.len() as u64))
             .body(body)
     }
 
-    async fn upload_single(&self, url: &reqwest::Url, src: &Source) -> Result<(), CacheError> {
+    async fn upload_single(
+        &self,
+        url: &reqwest::Url,
+        src: &Source,
+        started: Instant,
+    ) -> Result<(), CacheError> {
         let body = src
             .read(0, src.len())
             .await
             .map_err(|e| CacheError::Io(e.to_string()))?;
-        self.send_retrying("blob upload", || {
+        self.send_retrying("blob upload", src.len(), started, || {
             self.blob_put(url.clone(), body.clone())
                 .header("x-ms-blob-type", "BlockBlob")
                 .header("Content-Type", "application/octet-stream")
@@ -334,7 +362,12 @@ impl GhaTransport {
 
     /// `Put Block` for every block (a failed block is retried alone, finished blocks are never
     /// re-sent), then `Put Block List`. Memory is bounded by `block_size * concurrency`.
-    async fn upload_blocks(&self, url: &reqwest::Url, src: &Source) -> Result<(), CacheError> {
+    async fn upload_blocks(
+        &self,
+        url: &reqwest::Url,
+        src: &Source,
+        started: Instant,
+    ) -> Result<(), CacheError> {
         let (total, bs) = (src.len(), self.tuning.block_size.max(1) as u64);
         let blocks = total.div_ceil(bs);
         if blocks > 50_000 {
@@ -353,7 +386,7 @@ impl GhaTransport {
                 u.query_pairs_mut()
                     .append_pair("comp", "block")
                     .append_pair("blockid", &block_id(i));
-                self.send_retrying(&format!("put block {i}/{blocks}"), || {
+                self.send_retrying(&format!("put block {i}/{blocks}"), len, started, || {
                     self.blob_put(u.clone(), body.clone())
                         .header("Content-Type", "application/octet-stream")
                 })
@@ -365,7 +398,7 @@ impl GhaTransport {
         let mut u = url.clone();
         u.query_pairs_mut().append_pair("comp", "blocklist");
         let xml = Bytes::from(block_list_xml(blocks));
-        self.send_retrying("put block list", || {
+        self.send_retrying("put block list", xml.len() as u64, started, || {
             self.blob_put(u.clone(), xml.clone())
                 .header("Content-Type", "application/xml")
         })
@@ -388,11 +421,13 @@ impl GhaTransport {
         }
         let url = reqwest::Url::parse(&created.signed_upload_url)
             .map_err(|_| CacheError::Internal("CreateCacheEntry returned an invalid URL".into()))?;
+        let started = Instant::now();
         if src.len() <= self.tuning.single_shot_max {
-            self.upload_single(&url, &src).await?;
+            self.upload_single(&url, &src, started).await?;
         } else {
-            self.upload_blocks(&url, &src).await?;
+            self.upload_blocks(&url, &src, started).await?;
         }
+        tracing::info!(%key, bytes = src.len(), elapsed_ms = started.elapsed().as_millis() as u64, "uploaded cache entry");
         let fin: FinalizeResp = twirp(
             &self.client,
             "FinalizeCacheEntryUpload",
@@ -438,15 +473,23 @@ impl GhaTransport {
     }
 
     /// One download attempt; a failed attempt may have written part of `dest`.
-    async fn download_once(&self, url: &str, dest: &Dest<'_>) -> Result<Vec<u8>, CacheError> {
+    /// `None` when the storage service no longer has the blob (404/410).
+    async fn download_once(
+        &self,
+        url: &str,
+        dest: &Dest<'_>,
+    ) -> Result<Option<Vec<u8>>, CacheError> {
         let unavailable = |e: reqwest::Error| CacheError::BackendUnavailable(scrub(e));
         let mut r = self
             .client
-            .http
+            .download
             .get(url)
             .send()
             .await
             .map_err(unavailable)?;
+        if matches!(r.status().as_u16(), 404 | 410) {
+            return Ok(None);
+        }
         if !r.status().is_success() {
             let status = r.status();
             let msg = format!("download: HTTP {status}");
@@ -481,10 +524,10 @@ impl GhaTransport {
         if let Some(mut f) = file {
             f.flush().await.map_err(|e| CacheError::Io(e.to_string()))?;
         }
-        Ok(mem)
+        Ok(Some(mem))
     }
 
-    async fn download(&self, url: &str, dest: Dest<'_>) -> Result<Vec<u8>, CacheError> {
+    async fn download(&self, url: &str, dest: Dest<'_>) -> Result<Option<Vec<u8>>, CacheError> {
         let mut last = CacheError::BackendUnavailable("download: no attempts made".into());
         for attempt in 0..self.tuning.attempts.max(1) {
             if attempt > 0 {
@@ -510,8 +553,10 @@ impl CacheTransport for GhaTransport {
         let Some((url, matched_key)) = self.lookup(key, restore_prefixes).await? else {
             return Ok(None);
         };
-        let data = self.download(&url, Dest::Mem).await?;
-        Ok(Some(RestoredEntry { matched_key, data }))
+        Ok(self
+            .download(&url, Dest::Mem)
+            .await?
+            .map(|data| RestoredEntry { matched_key, data }))
     }
 
     async fn restore_to_file(
@@ -523,8 +568,10 @@ impl CacheTransport for GhaTransport {
         let Some((url, matched_key)) = self.lookup(key, restore_prefixes).await? else {
             return Ok(None);
         };
-        self.download(&url, Dest::File(dest)).await?;
-        Ok(Some(matched_key))
+        Ok(self
+            .download(&url, Dest::File(dest))
+            .await?
+            .map(|_| matched_key))
     }
 
     async fn exists(&self, key: &str) -> Result<bool, CacheError> {
@@ -753,6 +800,7 @@ mod tests {
                 concurrency: 2,
                 attempts: 3,
                 retry_base: Duration::from_millis(1),
+                deadline: Duration::from_secs(60),
             },
         )
     }
@@ -1012,5 +1060,142 @@ mod tests {
     fn timeout_scales_with_size() {
         assert!(transfer_timeout(1 << 30) > Duration::from_secs(3600));
         assert!(transfer_timeout(0) >= Duration::from_secs(30));
+    }
+
+    fn with_stall_timeout(server: &MockServer, stall: Duration, tuning: Tuning) -> GhaTransport {
+        GhaTransport::with_tuning(
+            GhaClient::with_download_stall_timeout(server.uri(), "tok".into(), "v", stall).unwrap(),
+            tuning,
+        )
+    }
+
+    fn fast_tuning() -> Tuning {
+        Tuning {
+            block_size: 4,
+            single_shot_max: 4,
+            concurrency: 2,
+            attempts: 2,
+            retry_base: Duration::from_millis(1),
+            deadline: Duration::from_secs(60),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_upload_is_not_cut_off_by_the_download_stall_timeout() {
+        // The stall timeout also bounds the wait for response headers, which for an upload
+        // includes sending the body; uploads rely on their own per-request timeout instead.
+        let s = MockServer::start().await;
+        mount_create_and_finalize(&s, "10").await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(201).set_delay(Duration::from_millis(600)))
+            .mount(&s)
+            .await;
+        let t = with_stall_timeout(&s, Duration::from_millis(150), fast_tuning());
+        assert_eq!(
+            t.save("big", vec![1; 10]).await.unwrap(),
+            SaveOutcome::Saved
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_download_fails_instead_of_hanging() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("{SVC}/GetCacheEntryDownloadURL")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "signedDownloadUrl": format!("{}/blob", s.uri())
+            })))
+            .mount(&s)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/blob"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(800)))
+            .mount(&s)
+            .await;
+        let t = with_stall_timeout(&s, Duration::from_millis(150), fast_tuning());
+        let err = t.restore("k", &[]).await.err().unwrap();
+        assert!(matches!(err, CacheError::BackendUnavailable(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_upload_gives_up_at_its_deadline() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("{SVC}/CreateCacheEntry")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "signed_upload_url": format!("{}/up", s.uri())
+            })))
+            .mount(&s)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&s)
+            .await;
+        let t = with_stall_timeout(
+            &s,
+            Duration::from_secs(60),
+            Tuning {
+                attempts: 100,
+                retry_base: Duration::from_millis(40),
+                deadline: Duration::from_millis(300),
+                ..fast_tuning()
+            },
+        );
+        let err = t.save("big", vec![1; 10]).await.unwrap_err();
+        assert!(err.to_string().contains("deadline"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn permanent_upload_errors_are_internal_not_retriable() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("{SVC}/CreateCacheEntry")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "signed_upload_url": format!("{}/up", s.uri())
+            })))
+            .mount(&s)
+            .await;
+        Mock::given(method("PUT"))
+            .and(wiremock::matchers::query_param("comp", "blocklist"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&s)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&s)
+            .await;
+        let err = small_blocks(&s).save("big", vec![1; 10]).await.unwrap_err();
+        assert!(matches!(err, CacheError::Internal(_)), "{err:?}");
+        let commits = puts(&s)
+            .await
+            .iter()
+            .filter(|r| query(r, "comp").as_deref() == Some("blocklist"))
+            .count();
+        assert_eq!(commits, 1, "403 is not retried");
+    }
+
+    #[tokio::test]
+    async fn a_blob_the_storage_service_no_longer_has_restores_as_a_miss() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("{SVC}/GetCacheEntryDownloadURL")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "signedDownloadUrl": format!("{}/blob", s.uri())
+            })))
+            .mount(&s)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(2)
+            .mount(&s)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let t = small_blocks(&s);
+        assert!(t.restore("k", &[]).await.unwrap().is_none());
+        assert!(t
+            .restore_to_file("k", &[], &dir.path().join("o"))
+            .await
+            .unwrap()
+            .is_none());
     }
 }

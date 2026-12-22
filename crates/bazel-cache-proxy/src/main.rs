@@ -52,8 +52,15 @@ where
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let rt = tokio::runtime::Runtime::new().expect("failed to start the async runtime");
+    rt.block_on(run());
+    // A pack build in `spawn_blocking` cannot be cancelled; dropping the runtime would wait for
+    // it however long it takes, so cap that wait.
+    rt.shutdown_timeout(std::time::Duration::from_secs(5));
+}
+
+async fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
