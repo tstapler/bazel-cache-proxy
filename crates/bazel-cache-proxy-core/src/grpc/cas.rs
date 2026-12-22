@@ -28,6 +28,8 @@ const OK: i32 = 0;
 const NOT_FOUND: i32 = 5;
 const INVALID_ARGUMENT: i32 = 3;
 const INTERNAL: i32 = 13;
+/// Permanent for Bazel's gRPC client; RESOURCE_EXHAUSTED would be retried.
+const FAILED_PRECONDITION: i32 = 9;
 
 pub struct CasService {
     backend: Arc<dyn StorageBackend>,
@@ -207,6 +209,9 @@ async fn update_one(
         .await
     {
         Ok(()) => update_status(Some(digest), OK, ""),
+        Err(e @ CacheError::TooLarge { .. }) => {
+            update_status(Some(digest), FAILED_PRECONDITION, e.to_string())
+        }
         Err(e) => update_status(Some(digest), INTERNAL, e.to_string()),
     }
 }

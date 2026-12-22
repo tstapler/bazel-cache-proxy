@@ -11,6 +11,10 @@ pub enum CacheError {
     #[error("size mismatch: expected {expected}, got {actual}")]
     SizeMismatch { expected: i64, actual: i64 },
 
+    /// A single blob that can never fit in the local store, however much is evicted.
+    #[error("blob of {size} bytes exceeds the {max} byte store limit")]
+    TooLarge { size: u64, max: u64 },
+
     #[error("backend unavailable: {0}")]
     BackendUnavailable(String),
 

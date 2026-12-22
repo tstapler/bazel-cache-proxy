@@ -98,6 +98,7 @@ pub fn cache_error_to_status(e: CacheError) -> Status {
     match e {
         CacheError::NotFound => Status::not_found("not found"),
         CacheError::BackendUnavailable(msg) => Status::unavailable(msg),
+        CacheError::TooLarge { .. } => Status::failed_precondition(e.to_string()),
         CacheError::HashMismatch { .. }
         | CacheError::InvalidDigest(_)
         | CacheError::InvalidArgument(_) => Status::invalid_argument(e.to_string()),
@@ -287,5 +288,12 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), Code::NotFound);
+    }
+
+    #[test]
+    // Bazel retries RESOURCE_EXHAUSTED (and UNAVAILABLE); a blob that will never fit must not be.
+    fn a_blob_too_large_for_the_store_is_a_permanent_failed_precondition() {
+        let s = cache_error_to_status(CacheError::TooLarge { size: 9, max: 5 });
+        assert_eq!(s.code(), Code::FailedPrecondition);
     }
 }

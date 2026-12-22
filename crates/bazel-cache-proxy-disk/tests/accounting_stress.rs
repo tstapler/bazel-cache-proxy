@@ -2,7 +2,7 @@
 //! what is on disk. Seeds are fixed, so a failing (config, seed) pair is reported and reproducible
 //! as an input (thread scheduling still varies, so a rare miss needs a rerun).
 
-use bazel_cache_proxy_core::{backend::StorageBackend, entry_kind::EntryKind};
+use bazel_cache_proxy_core::{backend::StorageBackend, entry_kind::EntryKind, error::CacheError};
 use bazel_cache_proxy_disk::DiskBackend;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -47,7 +47,7 @@ async fn run(c: &Cfg, seed: u64) -> Option<String> {
     );
     let mut workers = vec![];
     for w in 0..8u64 {
-        let (b, blobs, delete) = (b.clone(), blobs.clone(), c.delete);
+        let (b, blobs, delete, c_max) = (b.clone(), blobs.clone(), c.delete, c.max_size);
         workers.push(tokio::spawn(async move {
             let mut x = seed
                 .wrapping_mul(6364136223846793005)
@@ -66,7 +66,16 @@ async fn run(c: &Cfg, seed: u64) -> Option<String> {
                 match (x >> 20) % 10 {
                     0..=5 => {
                         let r = std::io::Cursor::new(d.clone());
-                        let _ = b.put(kind, h, d.len() as i64, Box::new(r)).await;
+                        // Oversized blobs (the store limit can be below a blob) are the only
+                        // legitimate failure.
+                        let r = b.put(kind, h, d.len() as i64, Box::new(r)).await;
+                        if let Err(e) = r {
+                            assert!(
+                                matches!(e, CacheError::TooLarge { .. }) && d.len() as u64 > c_max,
+                                "unexpected put failure for {} bytes: {e}",
+                                d.len()
+                            );
+                        }
                     }
                     6 | 7 => {
                         let _ = b.contains(kind, h, 0).await;
@@ -125,6 +134,17 @@ async fn tracked_state_matches_disk_under_concurrency() {
         },
         Cfg {
             max_size: 100_000,
+            lru_cap: 1000,
+            delete: true,
+        },
+        // Limits below many of the blobs (50-450 B): oversized puts mixed with evicting ones.
+        Cfg {
+            max_size: 300,
+            lru_cap: 1000,
+            delete: false,
+        },
+        Cfg {
+            max_size: 150,
             lru_cap: 1000,
             delete: true,
         },
