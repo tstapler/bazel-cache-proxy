@@ -23,6 +23,8 @@ use crate::{
 };
 
 const READ_CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB
+/// Floor for the chunk size: the size in a resource name is client-supplied.
+const MIN_CHUNK_SIZE: usize = 4096;
 
 pub struct ByteStreamService {
     backend: Arc<dyn StorageBackend>,
@@ -47,6 +49,12 @@ impl ByteStream for ByteStreamService {
         request: Request<ReadRequest>,
     ) -> Result<Response<Self::ReadStream>, Status> {
         let req = request.into_inner();
+        if req.read_offset < 0 {
+            return Err(Status::out_of_range("negative read_offset"));
+        }
+        if req.read_limit < 0 {
+            return Err(Status::invalid_argument("negative read_limit"));
+        }
         let parsed = ReadResourceName::parse(&req.resource_name)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
@@ -79,7 +87,7 @@ impl ByteStream for ByteStreamService {
 
         let (tx, rx) = mpsc::channel(32);
         let read_limit = req.read_limit;
-        let chunk_size = (parsed.size.max(1) as usize).min(READ_CHUNK_SIZE);
+        let chunk_size = (parsed.size.max(0) as usize).clamp(MIN_CHUNK_SIZE, READ_CHUNK_SIZE);
 
         tokio::spawn(async move {
             let mut remaining = if read_limit > 0 {
@@ -219,5 +227,63 @@ impl ByteStream for ByteStreamService {
                 complete: false,
             }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::InMemoryBackend;
+    use tonic::Code;
+
+    async fn read_err(offset: i64, limit: i64) -> Status {
+        let svc = ByteStreamService::new(Arc::new(InMemoryBackend::new()));
+        svc.read(Request::new(ReadRequest {
+            resource_name: format!("blobs/{}/3", "a".repeat(64)),
+            read_offset: offset,
+            read_limit: limit,
+        }))
+        .await
+        .map(|_| ())
+        .expect_err("must fail")
+    }
+
+    #[tokio::test]
+    async fn negative_offset_and_limit_are_rejected() {
+        assert_eq!(read_err(-1, 0).await.code(), Code::OutOfRange);
+        assert_eq!(read_err(0, -1).await.code(), Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn a_lying_small_size_does_not_shrink_chunks_below_the_floor() {
+        use sha2::{Digest as _, Sha256};
+        let backend = Arc::new(InMemoryBackend::new());
+        let data = vec![9u8; 10_000];
+        let hash = format!("{:x}", Sha256::digest(&data));
+        backend
+            .put(
+                EntryKind::CAS,
+                &hash,
+                10_000,
+                Box::new(std::io::Cursor::new(data)),
+            )
+            .await
+            .unwrap();
+        let svc = ByteStreamService::new(backend);
+        let mut s = svc
+            .read(Request::new(ReadRequest {
+                resource_name: format!("blobs/{hash}/1"),
+                read_offset: 0,
+                read_limit: 0,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut chunks = 0;
+        while let Some(c) = s.next().await {
+            assert!(!c.unwrap().data.is_empty());
+            chunks += 1;
+        }
+        assert!(chunks <= 3, "got {chunks} chunks");
     }
 }

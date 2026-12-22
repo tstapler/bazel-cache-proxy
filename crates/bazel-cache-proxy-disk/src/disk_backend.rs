@@ -11,6 +11,23 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::sync::Mutex;
 
+/// Removes the temp file on every exit path unless the rename succeeded.
+struct TmpGuard(Option<PathBuf>);
+
+impl TmpGuard {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TmpGuard {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 pub struct DiskBackend {
     root: PathBuf,
     max_size: u64,
@@ -22,6 +39,15 @@ pub struct DiskBackend {
 impl DiskBackend {
     /// Create or open a DiskBackend at `root` with `max_size_bytes` LRU eviction limit.
     pub async fn new(root: PathBuf, max_size_bytes: u64) -> Result<Self, CacheError> {
+        Self::with_lru_capacity(root, max_size_bytes, 1_000_000).await
+    }
+
+    /// `lru_capacity` bounds the number of tracked entries; the oldest is deleted beyond it.
+    pub async fn with_lru_capacity(
+        root: PathBuf,
+        max_size_bytes: u64,
+        lru_capacity: usize,
+    ) -> Result<Self, CacheError> {
         // Create subdirs
         for kind in &["AC", "CAS"] {
             tokio::fs::create_dir_all(root.join(kind))
@@ -30,7 +56,7 @@ impl DiskBackend {
         }
 
         // Scan existing files to populate LRU cache
-        let lru_capacity = std::num::NonZeroUsize::new(1_000_000).unwrap();
+        let lru_capacity = std::num::NonZeroUsize::new(lru_capacity.max(1)).unwrap();
         let mut lru: LruCache<String, u64> = LruCache::new(lru_capacity);
         let mut total_size: u64 = 0;
 
@@ -147,6 +173,16 @@ impl StorageBackend for DiskBackend {
             0
         };
 
+        // Replacing an entry frees its old bytes, so only the growth needs room.
+        let replaced = self
+            .lru
+            .lock()
+            .await
+            .peek(&Self::lru_key(kind, hash))
+            .copied()
+            .unwrap_or(0);
+        let needed = needed.saturating_sub(replaced);
+
         // Evict if needed
         evict_to_fit(
             &self.lru,
@@ -157,7 +193,8 @@ impl StorageBackend for DiskBackend {
         )
         .await?;
 
-        let tmp_path = self.tmp_path(kind, hash);
+        let tmp = TmpGuard(Some(self.tmp_path(kind, hash)));
+        let tmp_path = tmp.0.clone().expect("armed");
         let final_path = self.entry_path(kind, hash);
 
         // Write to temp file with hashing
@@ -214,20 +251,29 @@ impl StorageBackend for DiskBackend {
                 tokio::fs::rename(&tmp_path, &final_path)
                     .await
                     .map_err(|e| CacheError::Io(e.to_string()))?;
+                tmp.disarm();
                 let actual_size = actual_written as u64;
                 let key = Self::lru_key(kind, hash);
-                let mut lru = self.lru.lock().await;
-                // Replacing an existing entry must not count its bytes twice.
-                if let Some(old) = lru.put(key, actual_size) {
-                    self.current_size.fetch_sub(old, Ordering::Relaxed);
-                }
+                let pushed = self.lru.lock().await.push(key.clone(), actual_size);
                 self.current_size.fetch_add(actual_size, Ordering::Relaxed);
+                match pushed {
+                    // Replacing an existing entry must not count its bytes twice.
+                    Some((k, old)) if k == key => {
+                        self.current_size.fetch_sub(old, Ordering::Relaxed);
+                    }
+                    // At LRU capacity the oldest key is dropped; its file must go too.
+                    Some((k, old)) => {
+                        self.current_size.fetch_sub(old, Ordering::Relaxed);
+                        let path = self
+                            .root
+                            .join(k.replace('/', std::path::MAIN_SEPARATOR_STR));
+                        let _ = tokio::fs::remove_file(path).await;
+                    }
+                    None => {}
+                }
                 Ok(())
             }
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                Err(e)
-            }
+            Err(e) => Err(e),
         }
     }
 
@@ -500,5 +546,94 @@ mod tests {
             t.await.unwrap();
         }
         assert_eq!(backend.current_size(), data.len() as u64);
+    }
+
+    struct FailingReader(bool);
+    impl AsyncRead for FailingReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.0 {
+                return std::task::Poll::Ready(Err(std::io::Error::other("boom")));
+            }
+            self.0 = true;
+            buf.put_slice(b"partial");
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn tmp_files(dir: &TempDir) -> usize {
+        std::fs::read_dir(dir.path().join("CAS"))
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|x| x == "tmp")
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn failed_puts_leave_no_temp_files() {
+        let (backend, dir) = make_backend(1024 * 1024).await;
+        let hash = "a".repeat(64);
+        for _ in 0..3 {
+            let r = backend
+                .put(EntryKind::CAS, &hash, 100, Box::new(FailingReader(false)))
+                .await;
+            assert!(r.is_err());
+        }
+        assert_eq!(tmp_files(&dir), 0);
+        // A hash mismatch is cleaned up too.
+        let r = backend
+            .put(
+                EntryKind::CAS,
+                &hash,
+                3,
+                Box::new(std::io::Cursor::new(b"abc".to_vec())),
+            )
+            .await;
+        assert!(r.is_err());
+        assert_eq!(tmp_files(&dir), 0);
+    }
+
+    #[tokio::test]
+    async fn lru_capacity_overflow_deletes_the_dropped_entry() {
+        let dir = TempDir::new().unwrap();
+        let backend = DiskBackend::with_lru_capacity(dir.path().to_path_buf(), 1 << 20, 2)
+            .await
+            .unwrap();
+        let a = put_bytes(&backend, EntryKind::CAS, b"aaaa").await;
+        put_bytes(&backend, EntryKind::CAS, b"bbbbb").await;
+        put_bytes(&backend, EntryKind::CAS, b"cccccc").await;
+        assert_eq!(backend.contains(EntryKind::CAS, &a, 4).await.unwrap(), None);
+        assert_eq!(backend.current_size(), 11);
+    }
+
+    #[tokio::test]
+    async fn replacing_an_entry_does_not_evict_for_its_own_bytes() {
+        let (backend, _dir) = make_backend(100).await;
+        let ac = "b".repeat(64);
+        for _ in 0..3 {
+            backend
+                .put(
+                    EntryKind::AC,
+                    &ac,
+                    80,
+                    Box::new(std::io::Cursor::new(vec![1u8; 80])),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(backend.current_size(), 80);
+        assert!(backend
+            .contains(EntryKind::AC, &ac, 80)
+            .await
+            .unwrap()
+            .is_some());
     }
 }

@@ -164,17 +164,17 @@ fn update_status(
 
 /// SHA-256 of `data`; large inputs are hashed on the blocking pool so they do not stall the
 /// async workers.
-async fn sha256_hex(data: Vec<u8>) -> (Vec<u8>, String) {
+async fn sha256_hex(data: Vec<u8>) -> Result<(Vec<u8>, String), String> {
     if data.len() < OFFLOAD_HASH_BYTES {
         let h = format!("{:x}", Sha256::digest(&data));
-        return (data, h);
+        return Ok((data, h));
     }
     tokio::task::spawn_blocking(move || {
         let h = format!("{:x}", Sha256::digest(&data));
         (data, h)
     })
     .await
-    .expect("hash task panicked")
+    .map_err(|e| format!("hash task failed: {e}"))
 }
 
 async fn update_one(
@@ -184,7 +184,10 @@ async fn update_one(
     let Some(digest) = blob.digest else {
         return update_status(None, INVALID_ARGUMENT, "missing digest");
     };
-    let (data, actual_hash) = sha256_hex(blob.data).await;
+    let (data, actual_hash) = match sha256_hex(blob.data).await {
+        Ok(v) => v,
+        Err(e) => return update_status(Some(digest), INTERNAL, e),
+    };
     if actual_hash != digest.hash {
         let msg = format!("hash mismatch: expected {}, got {actual_hash}", digest.hash);
         return update_status(Some(digest), INVALID_ARGUMENT, msg);

@@ -313,10 +313,22 @@ impl StorageBackend for InstrumentedBackend {
     }
 
     async fn flush(&self) -> Result<FlushReport, CacheError> {
-        let started = Instant::now();
+        // A flush abandoned by the caller's timeout drops this future; count it as a failure.
+        struct Abandoned<'a>(&'a CacheStats, Instant, bool);
+        impl Drop for Abandoned<'_> {
+            fn drop(&mut self) {
+                if !self.2 {
+                    let err = Err(CacheError::Internal("flush abandoned".into()));
+                    self.0
+                        .record_flush(self.1.elapsed().as_millis() as u64, &err);
+                }
+            }
+        }
+        let mut guard = Abandoned(self.stats, Instant::now(), false);
         let r = self.inner.flush().await;
+        guard.2 = true;
         self.stats
-            .record_flush(started.elapsed().as_millis() as u64, &r);
+            .record_flush(guard.1.elapsed().as_millis() as u64, &r);
         r
     }
 }
@@ -377,6 +389,54 @@ mod tests {
         assert_eq!((s.cas_puts, s.ac_puts), (1, 0));
         assert_eq!((s.bytes_stored, s.bytes_served), (n as u64, n as u64));
         assert_eq!(s.schema, SCHEMA_VERSION);
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_flush_is_counted_as_a_failure() {
+        struct Hang;
+        #[async_trait]
+        impl StorageBackend for Hang {
+            async fn contains(
+                &self,
+                _: EntryKind,
+                _: &str,
+                _: i64,
+            ) -> Result<Option<i64>, CacheError> {
+                Ok(None)
+            }
+            async fn get(
+                &self,
+                _: EntryKind,
+                _: &str,
+                _: i64,
+            ) -> Result<Option<Box<dyn AsyncRead + Send + Unpin>>, CacheError> {
+                Ok(None)
+            }
+            async fn put(
+                &self,
+                _: EntryKind,
+                _: &str,
+                _: i64,
+                _: Box<dyn AsyncRead + Send + Unpin>,
+            ) -> Result<(), CacheError> {
+                Ok(())
+            }
+            async fn delete(&self, _: EntryKind, _: &str) -> Result<(), CacheError> {
+                Ok(())
+            }
+            async fn flush(&self) -> Result<FlushReport, CacheError> {
+                std::future::pending().await
+            }
+        }
+        let stats: &'static CacheStats = Box::leak(Box::default());
+        let b = InstrumentedBackend {
+            inner: Arc::new(Hang),
+            stats,
+        };
+        let r = tokio::time::timeout(std::time::Duration::from_millis(20), b.flush()).await;
+        assert!(r.is_err());
+        let s = stats.snapshot();
+        assert_eq!((s.flushes, s.flush_failures), (1, 1));
     }
 
     #[test]
