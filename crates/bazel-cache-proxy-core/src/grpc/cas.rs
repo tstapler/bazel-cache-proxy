@@ -3,10 +3,11 @@ use crate::{
     backend::StorageBackend,
     digest::EMPTY_SHA256,
     entry_kind::EntryKind,
+    error::CacheError,
     proto::reapi::{
-        batch_read_blobs_response, batch_update_blobs_response,
+        batch_read_blobs_response, batch_update_blobs_request, batch_update_blobs_response,
         content_addressable_storage_server::ContentAddressableStorage, BatchReadBlobsRequest,
-        BatchReadBlobsResponse, BatchUpdateBlobsRequest, BatchUpdateBlobsResponse,
+        BatchReadBlobsResponse, BatchUpdateBlobsRequest, BatchUpdateBlobsResponse, Digest,
         FindMissingBlobsRequest, FindMissingBlobsResponse, GetTreeRequest, GetTreeResponse,
     },
 };
@@ -17,6 +18,10 @@ use tokio::io::AsyncReadExt;
 use tonic::{Request, Response, Status};
 
 pub const BATCH_READ_CONCURRENCY: usize = 32;
+const FIND_MISSING_CONCURRENCY: usize = 64;
+const BATCH_UPDATE_CONCURRENCY: usize = 16;
+const PREALLOC_CAP: i64 = 4 << 20;
+const OFFLOAD_HASH_BYTES: usize = 256 << 10;
 
 // gRPC canonical status codes
 const OK: i32 = 0;
@@ -41,19 +46,27 @@ impl ContentAddressableStorage for CasService {
         request: Request<FindMissingBlobsRequest>,
     ) -> Result<Response<FindMissingBlobsResponse>, Status> {
         let req = request.into_inner();
+        let backend = &self.backend;
+        // Ordered so the response lists missing digests in request order.
+        let checked: Vec<Result<Option<Digest>, CacheError>> =
+            futures::stream::iter(req.blob_digests)
+                .map(|d| async move {
+                    if d.hash == EMPTY_SHA256 && d.size_bytes == 0 {
+                        return Ok(None);
+                    }
+                    Ok(backend
+                        .contains(EntryKind::CAS, &d.hash, d.size_bytes)
+                        .await?
+                        .is_none()
+                        .then_some(d))
+                })
+                .buffered(FIND_MISSING_CONCURRENCY)
+                .collect()
+                .await;
         let mut missing = Vec::new();
-        for d in req.blob_digests {
-            if d.hash == EMPTY_SHA256 && d.size_bytes == 0 {
-                continue;
-            }
-            match self
-                .backend
-                .contains(EntryKind::CAS, &d.hash, d.size_bytes)
-                .await
-            {
-                Ok(None) => missing.push(d),
-                Ok(Some(_)) => {}
-                Err(e) => return Err(cache_error_to_status(e)),
+        for r in checked {
+            if let Some(d) = r.map_err(cache_error_to_status)? {
+                missing.push(d);
             }
         }
         Ok(Response::new(FindMissingBlobsResponse {
@@ -71,47 +84,7 @@ impl ContentAddressableStorage for CasService {
         let responses = futures::stream::iter(req.digests)
             .map(|d| {
                 let backend = backend.clone();
-                async move {
-                    if d.hash == EMPTY_SHA256 && d.size_bytes == 0 {
-                        return batch_read_blobs_response::Response {
-                            digest: Some(d),
-                            data: vec![],
-                            status_code: OK,
-                            status_message: String::new(),
-                        };
-                    }
-                    match backend.get(EntryKind::CAS, &d.hash, d.size_bytes).await {
-                        Ok(Some(mut reader)) => {
-                            let mut buf = Vec::new();
-                            match reader.read_to_end(&mut buf).await {
-                                Ok(_) => batch_read_blobs_response::Response {
-                                    digest: Some(d),
-                                    data: buf,
-                                    status_code: OK,
-                                    status_message: String::new(),
-                                },
-                                Err(e) => batch_read_blobs_response::Response {
-                                    digest: Some(d),
-                                    data: vec![],
-                                    status_code: INTERNAL,
-                                    status_message: e.to_string(),
-                                },
-                            }
-                        }
-                        Ok(None) => batch_read_blobs_response::Response {
-                            digest: Some(d),
-                            data: vec![],
-                            status_code: NOT_FOUND,
-                            status_message: "not found".into(),
-                        },
-                        Err(e) => batch_read_blobs_response::Response {
-                            digest: Some(d),
-                            data: vec![],
-                            status_code: INTERNAL,
-                            status_message: e.to_string(),
-                        },
-                    }
-                }
+                async move { read_one(backend.as_ref(), d).await }
             })
             .buffer_unordered(BATCH_READ_CONCURRENCY)
             .collect::<Vec<_>>()
@@ -125,65 +98,12 @@ impl ContentAddressableStorage for CasService {
         request: Request<BatchUpdateBlobsRequest>,
     ) -> Result<Response<BatchUpdateBlobsResponse>, Status> {
         let req = request.into_inner();
-        let mut responses = Vec::new();
-
-        for blob in req.requests {
-            let proto_digest = match blob.digest {
-                Some(d) => d,
-                None => {
-                    responses.push(batch_update_blobs_response::Response {
-                        digest: None,
-                        status_code: INVALID_ARGUMENT,
-                        status_message: "missing digest".into(),
-                    });
-                    continue;
-                }
-            };
-
-            let data: Vec<u8> = blob.data;
-            let actual_hash = format!("{:x}", Sha256::digest(&data));
-            if actual_hash != proto_digest.hash {
-                responses.push(batch_update_blobs_response::Response {
-                    digest: Some(proto_digest.clone()),
-                    status_code: INVALID_ARGUMENT,
-                    status_message: format!(
-                        "hash mismatch: expected {}, got {actual_hash}",
-                        proto_digest.hash
-                    ),
-                });
-                continue;
-            }
-
-            let size = data.len() as i64;
-            let expected_size = proto_digest.size_bytes;
-            if size != expected_size {
-                responses.push(batch_update_blobs_response::Response {
-                    digest: Some(proto_digest),
-                    status_code: INVALID_ARGUMENT,
-                    status_message: format!("size mismatch: expected {expected_size}, got {size}",),
-                });
-                continue;
-            }
-
-            let reader = std::io::Cursor::new(data);
-            match self
-                .backend
-                .put(EntryKind::CAS, &proto_digest.hash, size, Box::new(reader))
-                .await
-            {
-                Ok(()) => responses.push(batch_update_blobs_response::Response {
-                    digest: Some(proto_digest),
-                    status_code: OK,
-                    status_message: String::new(),
-                }),
-                Err(e) => responses.push(batch_update_blobs_response::Response {
-                    digest: Some(proto_digest),
-                    status_code: INTERNAL,
-                    status_message: e.to_string(),
-                }),
-            }
-        }
-
+        let backend = &self.backend;
+        let responses = futures::stream::iter(req.requests)
+            .map(|blob| async move { update_one(backend.as_ref(), blob).await })
+            .buffered(BATCH_UPDATE_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
         Ok(Response::new(BatchUpdateBlobsResponse { responses }))
     }
 
@@ -194,6 +114,97 @@ impl ContentAddressableStorage for CasService {
         _request: Request<GetTreeRequest>,
     ) -> Result<Response<Self::GetTreeStream>, Status> {
         Err(Status::unimplemented("GetTree not supported"))
+    }
+}
+
+fn read_status(
+    digest: Digest,
+    data: Vec<u8>,
+    status_code: i32,
+    status_message: impl Into<String>,
+) -> batch_read_blobs_response::Response {
+    batch_read_blobs_response::Response {
+        digest: Some(digest),
+        data,
+        status_code,
+        status_message: status_message.into(),
+    }
+}
+
+async fn read_one(backend: &dyn StorageBackend, d: Digest) -> batch_read_blobs_response::Response {
+    if d.hash == EMPTY_SHA256 && d.size_bytes == 0 {
+        return read_status(d, Vec::new(), OK, "");
+    }
+    match backend.get(EntryKind::CAS, &d.hash, d.size_bytes).await {
+        Ok(Some(mut reader)) => {
+            // The digest carries the size, so one allocation suffices (capped against a lying
+            // client; `read_to_end` still grows past it).
+            let mut buf = Vec::with_capacity(d.size_bytes.clamp(0, PREALLOC_CAP) as usize);
+            match reader.read_to_end(&mut buf).await {
+                Ok(_) => read_status(d, buf, OK, ""),
+                Err(e) => read_status(d, Vec::new(), INTERNAL, e.to_string()),
+            }
+        }
+        Ok(None) => read_status(d, Vec::new(), NOT_FOUND, "not found"),
+        Err(e) => read_status(d, Vec::new(), INTERNAL, e.to_string()),
+    }
+}
+
+fn update_status(
+    digest: Option<Digest>,
+    status_code: i32,
+    status_message: impl Into<String>,
+) -> batch_update_blobs_response::Response {
+    batch_update_blobs_response::Response {
+        digest,
+        status_code,
+        status_message: status_message.into(),
+    }
+}
+
+/// SHA-256 of `data`; large inputs are hashed on the blocking pool so they do not stall the
+/// async workers.
+async fn sha256_hex(data: Vec<u8>) -> (Vec<u8>, String) {
+    if data.len() < OFFLOAD_HASH_BYTES {
+        let h = format!("{:x}", Sha256::digest(&data));
+        return (data, h);
+    }
+    tokio::task::spawn_blocking(move || {
+        let h = format!("{:x}", Sha256::digest(&data));
+        (data, h)
+    })
+    .await
+    .expect("hash task panicked")
+}
+
+async fn update_one(
+    backend: &dyn StorageBackend,
+    blob: batch_update_blobs_request::Request,
+) -> batch_update_blobs_response::Response {
+    let Some(digest) = blob.digest else {
+        return update_status(None, INVALID_ARGUMENT, "missing digest");
+    };
+    let (data, actual_hash) = sha256_hex(blob.data).await;
+    if actual_hash != digest.hash {
+        let msg = format!("hash mismatch: expected {}, got {actual_hash}", digest.hash);
+        return update_status(Some(digest), INVALID_ARGUMENT, msg);
+    }
+    let size = data.len() as i64;
+    if size != digest.size_bytes {
+        let msg = format!("size mismatch: expected {}, got {size}", digest.size_bytes);
+        return update_status(Some(digest), INVALID_ARGUMENT, msg);
+    }
+    match backend
+        .put(
+            EntryKind::CAS,
+            &digest.hash,
+            size,
+            Box::new(std::io::Cursor::new(data)),
+        )
+        .await
+    {
+        Ok(()) => update_status(Some(digest), OK, ""),
+        Err(e) => update_status(Some(digest), INTERNAL, e.to_string()),
     }
 }
 

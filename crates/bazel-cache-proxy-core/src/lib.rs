@@ -8,6 +8,7 @@ pub mod http;
 pub mod layered;
 pub mod noop;
 pub mod proto;
+pub mod stats;
 pub mod testing;
 
 // Re-export `semver` at the crate root so that the prost-generated code inside

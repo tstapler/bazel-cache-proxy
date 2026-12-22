@@ -6,7 +6,7 @@ ignored by the config loader; it is read separately. Validate with `validate-con
 
 | Key | Default | Meaning |
 |---|---|---|
-| `http_addr` | `127.0.0.1:9090` | HTTP listener (`/cache/{ac,cas}/<sha256>`, `/healthz`, `/readyz`, `/metrics`, `POST /admin/flush`) |
+| `http_addr` | `127.0.0.1:9090` | HTTP listener (`/cache/{ac,cas}/<sha256>`, `/healthz`, `/readyz`, `/metrics`, `GET /admin/stats` ([fields](stats.md)), `POST /admin/flush`) |
 | `grpc_addr` | `127.0.0.1:9091` | gRPC listener (REAPI cache + ByteStream) |
 | `metrics_path` | `/metrics` | Prometheus scrape path |
 | `shutdown_flush_timeout_secs` | `120` | Longest the final flush at shutdown may take; on expiry the proxy logs the error and exits with status 1 |

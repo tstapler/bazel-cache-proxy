@@ -211,6 +211,16 @@ impl PackBackend {
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "restored cache packs"
                 );
+                bazel_cache_proxy_core::stats::global().record_restore(
+                    bazel_cache_proxy_core::stats::RestoreOutcome {
+                        packs: r.packs.len() as u64,
+                        dropped: r.dropped.len() as u64,
+                        blobs: r.blobs,
+                        bytes: r.bytes,
+                        degraded: r.degraded,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    },
+                );
                 state.packs = r.packs;
                 state.new_blobs.extend(r.orphaned);
                 state.degraded = r.degraded;
@@ -2255,6 +2265,7 @@ mod tests {
                     name: "f".into(),
                     digest: digest(h, *n),
                     is_executable: false,
+                    ..Default::default()
                 })
                 .collect(),
             ..Default::default()
@@ -2272,6 +2283,7 @@ mod tests {
             output_directories: vec![OutputDirectory {
                 path: "d".into(),
                 tree_digest: digest(&format!("{:x}", Sha256::digest(tree)), tree.len()),
+                ..Default::default()
             }],
             ..Default::default()
         }
@@ -2863,6 +2875,7 @@ mod tests {
             output_directories: vec![bazel_cache_proxy_core::proto::reapi::OutputDirectory {
                 path: "d".into(),
                 tree_digest: digest(&hash_of('e'), 0),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -2909,6 +2922,7 @@ mod tests {
             output_directories: vec![bazel_cache_proxy_core::proto::reapi::OutputDirectory {
                 path: "d".into(),
                 tree_digest: digest(&hash_of('c'), 9),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -2928,6 +2942,7 @@ mod tests {
             output_directories: vec![bazel_cache_proxy_core::proto::reapi::OutputDirectory {
                 path: "d".into(),
                 tree_digest: digest(&hash_of('c'), tree.len()),
+                ..Default::default()
             }],
             ..Default::default()
         };

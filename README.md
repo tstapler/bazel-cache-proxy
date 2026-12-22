@@ -44,7 +44,11 @@ steps:
   - run: bazel build --remote_cache=http://127.0.0.1:9090/cache //...
   - name: Publish cache
     if: always()
-    run: curl -fsS --max-time 600 -X POST localhost:9090/admin/flush
+    continue-on-error: true
+    timeout-minutes: 10
+    run: |
+      curl -fsS --max-time 540 -X POST localhost:9090/admin/flush
+      curl -fsS localhost:9090/admin/stats | tee -a "$GITHUB_STEP_SUMMARY"
 ```
 
 The flush response says what was uploaded; `skipped_reason` explains a no-op (nothing new, uploads
@@ -58,7 +62,8 @@ the cache but not write it. More: [docs/how-to/use-in-github-actions.md](docs/ho
 `GET /metrics` (Prometheus): `bazel_cache_lookups_total{op,kind,result}`,
 `bazel_cache_put_total{kind}`, `bazel_cache_put_bytes_total{kind}`. `POST /admin/flush` returns
 a JSON report (packs, blobs, bytes uploaded, whether the cache was compacted). Startup logs
-how many packs and blobs were restored.
+how many packs and blobs were restored. `GET /admin/stats` and a `bazel-cache-proxy stats: {json}` log
+line at shutdown give hit rates, bytes and flush/restore timings; see [docs/reference/stats.md](docs/reference/stats.md).
 
 ## Security defaults
 

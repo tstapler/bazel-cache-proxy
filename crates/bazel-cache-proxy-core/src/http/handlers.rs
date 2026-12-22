@@ -122,6 +122,11 @@ fn record_lookup(op: &'static str, kind: crate::entry_kind::EntryKind, hit: bool
     .increment(1);
 }
 
+/// `GET /admin/stats`: the same JSON the proxy logs at shutdown (see `docs/reference/stats.md`).
+pub async fn stats() -> impl IntoResponse {
+    axum::Json(crate::stats::global().snapshot())
+}
+
 /// `POST /admin/flush`: publish pending writes now and report what was uploaded.
 pub async fn flush(State(state): State<AppState>) -> impl IntoResponse {
     match state.backend.flush().await {
@@ -356,5 +361,21 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn admin_stats_returns_the_documented_json() {
+        let req = Request::builder()
+            .uri("/admin/stats")
+            .body(Body::empty())
+            .unwrap();
+        let resp = make_app().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["schema"], crate::stats::SCHEMA_VERSION);
+        assert!(v["ac_get"].is_object());
     }
 }
