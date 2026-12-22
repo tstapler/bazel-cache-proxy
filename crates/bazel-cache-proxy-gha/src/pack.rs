@@ -5289,8 +5289,10 @@ mod tests {
         let start = tokio::time::Instant::now();
         let cutoff = start + std::time::Duration::from_millis(600);
         let r = b.flush_by(Some(cutoff)).await.unwrap();
+        // Slack for timer and scheduler jitter on a loaded runner (CI saw 0.2 ms over); an upload
+        // or manifest that ignored the cutoff would overrun by a whole 50 ms step or more.
         assert!(
-            start.elapsed() < std::time::Duration::from_millis(600),
+            start.elapsed() < std::time::Duration::from_millis(630),
             "{:?}",
             start.elapsed()
         );
