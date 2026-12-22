@@ -26,6 +26,8 @@ if [[ $phase == cold ]]; then
   proxy_flush p
   assert_eq "$FLUSH_CODE" 200 "flush HTTP status"
   assert_ge "$(jq -r '.packs_uploaded' <<<"$FLUSH_JSON")" 3 "packs uploaded to the real service"
+  # Size cap: this job shares the repository's 10 GB cache budget with everything else.
+  assert_le "$(jq -r '.bytes_uploaded' <<<"$FLUSH_JSON")" $((600 * 1024 * 1024)) "bytes uploaded to the real cache (cap 600 MiB)"
 else
   assert_ge "$(pstat p '.restore_packs')" 3 "packs restored from the real service"
   assert_eq "$(pstat p '.restore_degraded')" 0 "restore degraded"

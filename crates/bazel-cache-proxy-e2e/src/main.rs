@@ -9,7 +9,8 @@
 //! Control API (JSON, all under `/_fake`):
 //! - `GET /entries`: published entries `[{id,key,size,seq,ref,created_at,last_accessed_at}]`
 //! - `GET /counters`: request counters
-//! - `POST /faults`: replace the fault plan (see [`Faults`]); `{}` clears it
+//! - `POST /faults`: replace the fault plan (see [`Faults`]); `{}` clears it. Twirp calls need a
+//!   non-empty `Authorization: Bearer` token (401 otherwise); the token itself is not checked.
 //! - `DELETE /entries?match=<substring>` or `?key=<exact>`: delete entries (like `gh cache delete`)
 //! - `POST /age?match=<substring>&days=<n>`: backdate entries (to exercise age-based pruning)
 //! - `POST /reset`: drop every entry, counter and fault
@@ -43,6 +44,9 @@ struct Faults {
     put_status: u16,
     /// `FinalizeCacheEntryUpload` answers `ok:false`.
     finalize_fail: i64,
+    /// Twirp calls answer `twirp_status` (429 when 0), like a rate limit; the client retries these.
+    twirp_fail: i64,
+    twirp_status: u16,
     /// Blob downloads answer 500.
     download_fail: i64,
     /// Twirp calls and blob transfers are delayed by this many milliseconds.
@@ -169,12 +173,30 @@ async fn twirp(
     headers: HeaderMap,
     Json(req): Json<Value>,
 ) -> Response {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "));
+    if bearer.is_none_or(str::is_empty) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let host = host(&headers);
     let (key, version) = (str_field(&req, "key"), str_field(&req, "version"));
     let latency = app.inner.lock().unwrap().faults.latency_ms;
     delay(latency).await;
     let mut g = app.inner.lock().unwrap();
     let g = &mut *g;
+    let f = &mut g.faults;
+    if f.hits(key) && take(&mut f.twirp_fail) {
+        let status = if f.twirp_status == 0 {
+            429
+        } else {
+            f.twirp_status
+        };
+        return StatusCode::from_u16(status)
+            .unwrap_or(StatusCode::TOO_MANY_REQUESTS)
+            .into_response();
+    }
     let reply = match method.as_str() {
         "CreateCacheEntry" => {
             g.counters.create += 1;

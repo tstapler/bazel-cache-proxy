@@ -27,9 +27,7 @@ total=$(( $(bep_hits again) + $(bep_executed again) ))
 assert_ge "$(bep_hits again)" 1 "again: the cache still serves hits although the working set exceeds the store"
 summarize again a
 log "hit rate under eviction: $(bep_hits again)/$total; CAS misses $(pstat a '.cas_get.miss')"
-if [[ ${E2E_PR21:-0} == 1 ]]; then
-  assert_eq "$(pstat a '.cas_get.miss')" 0 "CAS misses (evicted outputs must hide their action results)"
-fi
+assert_eq "$(pstat a '.cas_get.miss')" 0 "CAS misses (evicted outputs must hide their action results)"
 
 # Churn 600 MiB of distinct blobs through the 345 MiB store, checking the disk as it goes.
 for i in $(seq 1 60); do

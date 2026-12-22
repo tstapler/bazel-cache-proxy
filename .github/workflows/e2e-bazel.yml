@@ -7,16 +7,12 @@ name: E2E Bazel scenarios
 # REAL Actions cache under a unique `exp-e2e-<run>-<attempt>` prefix. See
 # docs/how-to/run-e2e-scenarios.md.
 #
-# Scenarios 02 and 03, and the stricter checks inside 04, 05b and 08, need the fixes in PR #21
-# (dangling action results, degrading flush). Until it merges they run only when the repository
-# variable E2E_PR21 is 'true' or the dispatch input enable_pr21 is set; elsewhere they skip.
+# The live-cache jobs (real-gha) write about 400 MiB each to the repository's shared 10 GB Actions
+# cache, so they never run on pull requests: only nightly, on manual dispatch and on pushes to main.
 on:
   workflow_dispatch:
-    inputs:
-      enable_pr21:
-        description: Run the scenarios that need PR #21 (set when dispatching on a branch that has it)
-        type: boolean
-        default: false
+  push:
+    branches: [main]
   schedule:
     - cron: '41 4 * * *'
   pull_request:
@@ -33,10 +29,8 @@ permissions:
 
 concurrency:
   group: e2e-bazel-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  PR21: ${{ (inputs.enable_pr21 || vars.E2E_PR21 == 'true') && '1' || '0' }}
+  # A cancelled live-cache run would skip cleanup; only pull requests (which have no such jobs) cancel.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -65,6 +59,7 @@ jobs:
       fail-fast: false
       matrix:
         scenario:
+          - 00-harness-controls
           - 01-cold-warm
           - 02-degraded-restore
           - 03-flush-under-failure
@@ -74,6 +69,7 @@ jobs:
           - 06-shutdown-flush
           - 07-pr-readonly
           - 08-eviction-pressure
+          - 09-oversized-blob
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false }
@@ -87,7 +83,6 @@ jobs:
           PROXY_BIN: bin/bazel-cache-proxy
           FAKE_BIN: bin/fake-gha
           E2E_ROOT: ${{ runner.temp }}/e2e
-          E2E_PR21: ${{ env.PR21 }}
           E2E_REQUIRE_PRUNER: '1'
         run: scripts/e2e/run.sh "${{ matrix.scenario }}"
       - name: Proxy and Bazel logs
@@ -102,7 +97,7 @@ jobs:
   real-gha:
     name: real Actions cache (${{ matrix.phase }})
     needs: build
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -129,7 +124,7 @@ jobs:
 
   cleanup:
     needs: [build, real-gha]
-    if: always() && needs.build.result != 'skipped' && needs.real-gha.result != 'skipped'
+    if: always() && needs.real-gha.result != 'skipped'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

@@ -112,7 +112,7 @@ and signed storage URLs are never logged. See [SECURITY.md](SECURITY.md).
 | Unit and component | Packs, manifests, transport (mocked service), disk accounting | `cargo test --workspace` (CI: Test) |
 | Bazel smoke | Two builds against a disk backend, flags a CI `.bazelrc` sets | `scripts/bazel-smoke.sh` (CI: Bazel smoke) |
 | Real GitHub cache | Cold then warm on fresh runners; 300 MiB and 1 GiB blobs | `gha-cache-proof.yml`, `gha-large-blob-proof.yml`, `e2e-bazel.yml` (`real Actions cache`) |
-| End-to-end scenarios | Real Bazel 9.3.1 + the proxy + a fake cache service with fault injection: cold/warm, degraded restore, flush failures, concurrent writers, the repo's cache pruner, shutdown flush, read-only PR runs, eviction | `scripts/e2e/`, `e2e-bazel.yml`; [how to run](docs/how-to/run-e2e-scenarios.md) |
+| End-to-end scenarios | Real Bazel 9.3.1 + the proxy + a fake cache service with fault injection (gaps: docs/how-to/run-e2e-scenarios.md): cold/warm, degraded restore, flush failures, concurrent writers, the repo's cache pruner, shutdown flush, read-only PR runs, eviction | `scripts/e2e/`, `e2e-bazel.yml`; [how to run](docs/how-to/run-e2e-scenarios.md) |
 
 ## Documentation
 

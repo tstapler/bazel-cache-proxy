@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Scenario 2: a restore whose manifest lists packs the service no longer has. Bazel must never see
 # an action-cache hit followed by a CAS 404 (that is what trips the remote circuit breaker), the
-# build must still be correct, and the next flush must heal the cache. Needs PR #21.
+# build must still be correct, and the next flush must heal the cache.
 . "$(dirname "$0")/lib.sh"
-needs_pr21
 e2e_init 02-degraded-restore
 PACKS=('max_pack_bytes = "1 MiB"') # one pack per medium blob, so there are packs to lose
 

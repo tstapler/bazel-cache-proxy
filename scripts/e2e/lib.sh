@@ -5,8 +5,7 @@
 # never just an exit code. Sourced by scripts/e2e/NN-*.sh; see docs/how-to/run-e2e-scenarios.md.
 #
 # Environment: PROXY_BIN, FAKE_BIN (required); E2E_ROOT (scratch, default ~/.cache/bcp-e2e-run);
-# E2E_REPO_CACHE (shared Bazel repository cache); E2E_PR21=1 enables the scenarios that need the
-# dangling-action-result and flush-degrade fixes (PR #21); E2E_REAL_GHA=1 talks to the real
+# E2E_REPO_CACHE (shared Bazel repository cache); E2E_REAL_GHA=1 talks to the real
 # GitHub Actions cache (inside a job that exported ACTIONS_RESULTS_URL/ACTIONS_RUNTIME_TOKEN)
 # instead of the fake, and then FAKE_BIN is not needed.
 set -euo pipefail
@@ -40,16 +39,6 @@ assert_eq() { [[ "$1" == "$2" ]] || fail "$3: expected '$2', got '$1'"; pass "$3
 isnum() { [[ $1 =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || fail "$2: not a number: '$1'"; }
 assert_ge() { isnum "$1" "$3"; awk -v a="$1" -v b="$2" 'BEGIN{exit !(a>=b)}' || fail "$3: expected >= $2, got $1"; pass "$3 = $1 (>= $2)"; }
 assert_le() { isnum "$1" "$3"; awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<=b)}' || fail "$3: expected <= $2, got $1"; pass "$3 = $1 (<= $2)"; }
-
-# Scenarios that rely on fixes in PR #21 skip (exit 0) unless E2E_PR21=1.
-needs_pr21() {
-  if [[ ${E2E_PR21:-0} != 1 ]]; then
-    echo "SKIP [$SCENARIO]: needs the dangling-AC and flush-degrade fixes (PR #21); set E2E_PR21=1" >&2
-    echo "::warning::$SCENARIO skipped: needs PR #21 (set E2E_PR21=1 / repository variable E2E_PR21)"
-    echo "- $SCENARIO: SKIPPED (needs PR #21)" >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
-    exit 0
-  fi
-}
 
 cleanup() {
   local code=$?
@@ -176,7 +165,21 @@ BZ_FLAGS_CI=(--remote_timeout=3s --remote_retries=1
   --experimental_remote_failure_rate_threshold=10
   --experimental_remote_failure_window_interval=60s
   --remote_cache_compression --remote_download_toplevel)
+# The 3 s remote timeout can trip the breaker on a loaded runner even when the proxy is healthy.
+# That noise is retried once, and only when the proxy's own counters show no sign of a real
+# problem (no dangling results withheld, no CAS misses); anything else is left to fail the scenario.
 bazel_run() {
+  local label=$1 name=$2
+  log "load before bazel $label: $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || uptime)"
+  _bazel_once "$@"
+  if [[ $name != none ]] && grep -Eq 'high failure rate' "$work/bazel-$label.log" \
+    && [[ $(pstat "$name" '(.dangling_ac_dropped // 0) + .cas_get.miss') == 0 ]]; then
+    echo "::warning::$SCENARIO/$label: circuit breaker tripped with no dangling drops or CAS misses (load $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)); retrying once"
+    log "retrying bazel $label once after timeout noise"
+    _bazel_once "$@"
+  fi
+}
+_bazel_once() {
   local label=$1 name=$2; shift 2
   local ob=$work/ob-$label cache=()
   [[ $name != none ]] && cache=(--remote_cache="$(proxy_url "$name")/cache")

@@ -2,9 +2,8 @@
 # Scenario 4: two CI runs start from the same manifest and build different changes (a matrix
 # job's legs, or a main push and a re-run), then flush. A third run restores. Whatever the merge
 # policy, the result must be one consistent chain: nothing dropped on restore and no action
-# result without its outputs. 4a flushes one after the other: with PR #21's merging flush
-# (E2E_PR21=1) neither run's work may be lost; without it the later manifest hides the earlier
-# run's packs (documented). 4b flushes at the same instant: only consistency can be promised,
+# result without its outputs. 4a flushes one after the other: with the merging flush
+# neither run's work may be lost. 4b flushes at the same instant: only consistency can be promised,
 # because neither publisher can see the other yet.
 . "$(dirname "$0")/lib.sh"
 e2e_init 04-concurrent-writers
@@ -51,11 +50,7 @@ proxy_flush b; assert_eq "$FLUSH_CODE" 200 "run B flush HTTP status"
 proxy_stop a; proxy_stop b
 assert_ge "$(fake_count -manifest-)" 3 "manifests in the service (seed, A, B)"
 restore_check 4 salt-A salt-B
-if [[ ${E2E_PR21:-0} == 1 ]]; then
-  assert_eq "$SURVIVORS" 2 "4a: runs whose work survived (merging flush: both)"
-else
-  assert_ge "$SURVIVORS" 1 "4a: runs whose work survived (last writer wins)"
-fi
+assert_eq "$SURVIVORS" 2 "4a: runs whose work survived (merging flush: both)"
 survivors_4a=$SURVIVORS
 
 # 4b: both flush at the same instant, starting from whatever 4a left.

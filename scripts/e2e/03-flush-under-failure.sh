@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Scenario 3: the cache service rejects uploads (declined creates, a storage quota). /admin/flush
 # must report it (503 when nothing could be published, 200 + partial otherwise), must never publish
-# an action result without its outputs, and a later flush must converge. Needs PR #21.
+# an action result without its outputs, and a later flush must converge.
 . "$(dirname "$0")/lib.sh"
-needs_pr21
 e2e_init 03-flush-under-failure
 PACKS=('max_pack_bytes = "1 MiB"')
 
@@ -74,3 +73,27 @@ assert_eq "$FLUSH_CODE" 200 "flush after the quota was lifted: HTTP status"
 proxy_stop c
 restore_and_build converged-after-quota
 assert_eq "$(bep_executed converged-after-quota)" 0 "converged: actions executed locally"
+
+# 3d: rate limiting (HTTP 429 on the Twirp API). A short burst is absorbed by the client's retries.
+cold_unpublished d
+fake_faults '{"twirp_fail":2,"twirp_status":429}'
+proxy_flush d
+assert_eq "$FLUSH_CODE" 200 "flush through a 429 burst: HTTP status"
+assert_eq "$(jq -r '.partial // false' <<<"$FLUSH_JSON")" false "flush through a 429 burst is not partial"
+proxy_stop d
+restore_and_build converged-after-429-burst
+assert_eq "$(bep_executed converged-after-429-burst)" 0 "converged: actions executed locally"
+
+# 3e: sustained 429 on every pack call: an error, no manifest, and the next flush converges.
+cold_unpublished e
+fake_faults '{"matching":"-pack-","twirp_fail":-1,"twirp_status":429}'
+proxy_flush e
+[[ $FLUSH_CODE -ge 500 ]] || fail "sustained 429 answered HTTP $FLUSH_CODE"
+pass "sustained 429: flush answered HTTP $FLUSH_CODE"
+assert_eq "$(fake_count -manifest-)" 0 "manifests published while every pack call was rate limited"
+fake_faults '{}'
+proxy_flush e
+assert_eq "$FLUSH_CODE" 200 "flush after the rate limit lifted: HTTP status"
+proxy_stop e
+restore_and_build converged-after-429
+assert_eq "$(bep_executed converged-after-429)" 0 "converged: actions executed locally"
