@@ -574,12 +574,13 @@ mod tests {
             for _ in 0..(body_len >> 20) {
                 wr.write_all(&chunk).await?;
             }
-            std::io::Result::Ok(())
+            // Returned, not dropped: hyper cancels a request whose client half-closes.
+            std::io::Result::Ok(wr)
         });
-        let mut resp = Vec::new();
-        rd.read_to_end(&mut resp)
-            .await
-            .expect("connection reset while reading the response");
+        // Keep-alive: read the status line, not to EOF.
+        let mut resp = vec![0u8; 12];
+        let got = rd.read_exact(&mut resp).await;
+        got.expect("connection reset while reading the response");
         assert!(
             resp.starts_with(b"HTTP/1.1 413"),
             "{:?}",
