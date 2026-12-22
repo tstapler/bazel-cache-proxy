@@ -130,8 +130,21 @@ pub async fn stats() -> impl IntoResponse {
 /// `POST /admin/flush`: publish pending writes now and report what was uploaded.
 pub async fn flush(State(state): State<AppState>) -> impl IntoResponse {
     match state.backend.flush().await {
-        Ok(report) => axum::Json(report).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Ok(report) => {
+            if report.partial {
+                tracing::warn!(?report.warnings, "flush published only part of the cache");
+            }
+            axum::Json(report).into_response()
+        }
+        Err(e) => {
+            // The body is hidden by `curl -f`, so the log is where the real cause shows up.
+            tracing::error!("flush failed: {e}");
+            let status = match e {
+                CacheError::BackendUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, e.to_string()).into_response()
+        }
     }
 }
 
@@ -377,5 +390,83 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["schema"], crate::stats::SCHEMA_VERSION);
         assert!(v["ac_get"].is_object());
+    }
+
+    /// Only `flush` is meaningful here; the entry methods are never reached.
+    struct FlushStub(Result<crate::backend::FlushReport, CacheError>);
+
+    #[async_trait]
+    impl StorageBackend for FlushStub {
+        async fn contains(&self, _: EntryKind, _: &str, _: i64) -> Result<Option<i64>, CacheError> {
+            Ok(None)
+        }
+        async fn get(
+            &self,
+            _: EntryKind,
+            _: &str,
+            _: i64,
+        ) -> Result<Option<Box<dyn tokio::io::AsyncRead + Send + Unpin>>, CacheError> {
+            Ok(None)
+        }
+        async fn put(
+            &self,
+            _: EntryKind,
+            _: &str,
+            _: i64,
+            _: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+        ) -> Result<(), CacheError> {
+            Ok(())
+        }
+        async fn delete(&self, _: EntryKind, _: &str) -> Result<(), CacheError> {
+            Ok(())
+        }
+        async fn flush(&self) -> Result<crate::backend::FlushReport, CacheError> {
+            self.0.clone()
+        }
+    }
+
+    async fn post_flush(stub: FlushStub) -> (StatusCode, Vec<u8>) {
+        let app = build_router(Arc::new(stub), None);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/admin/flush")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, body.to_vec())
+    }
+
+    #[tokio::test]
+    async fn a_partial_flush_is_200_with_its_warnings_in_the_body() {
+        let report = crate::backend::FlushReport {
+            partial: true,
+            packs_uploaded: 3,
+            packs_failed: 1,
+            blobs_pending: 9,
+            warnings: vec!["pack k not published: quota".into()],
+            ..Default::default()
+        };
+        let (status, body) = post_flush(FlushStub(Ok(report))).await;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["partial"], true);
+        assert_eq!(v["blobs_pending"], 9);
+        assert_eq!(v["warnings"][0], "pack k not published: quota");
+    }
+
+    #[tokio::test]
+    async fn a_flush_that_published_nothing_says_why() {
+        let (status, body) = post_flush(FlushStub(Err(CacheError::BackendUnavailable(
+            "no pack could be published: quota".into(),
+        ))))
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(String::from_utf8_lossy(&body).contains("quota"));
+        let (status, _) = post_flush(FlushStub(Err(CacheError::Io("disk".into())))).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

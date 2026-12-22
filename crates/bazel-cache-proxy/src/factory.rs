@@ -78,6 +78,7 @@ async fn build_gha(c: &crate::config::GhaConfig) -> Arc<dyn StorageBackend> {
         max_blob_bytes: c.max_blob_bytes.as_u64(),
         max_packs: c.max_packs,
         upload,
+        flush_deadline: std::time::Duration::from_secs(c.flush_deadline_secs),
         run_id: PackConfig::default_run_id(),
     };
     match GhaClient::from_env("bazel-cache-proxy/v1") {

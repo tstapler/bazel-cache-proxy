@@ -61,7 +61,7 @@ the cache but not write it. More: [docs/how-to/use-in-github-actions.md](docs/ho
 
 `GET /metrics` (Prometheus): `bazel_cache_lookups_total{op,kind,result}`,
 `bazel_cache_put_total{kind}`, `bazel_cache_put_bytes_total{kind}`. `POST /admin/flush` returns
-a JSON report (packs, blobs, bytes uploaded, whether the cache was compacted). Startup logs
+a JSON report (packs, blobs, bytes uploaded, whether the cache was compacted, and `partial`/`warnings` when only some packs could be published). Startup logs
 how many packs and blobs were restored. `GET /admin/stats` and a `bazel-cache-proxy stats: {json}` log
 line at shutdown give hit rates, bytes and flush/restore timings; see [docs/reference/stats.md](docs/reference/stats.md).
 

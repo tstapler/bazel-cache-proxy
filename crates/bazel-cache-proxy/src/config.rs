@@ -99,6 +99,9 @@ pub struct GhaConfig {
     /// Publish new blobs on flush. `BAZEL_CACHE_PROXY_UPLOAD=false` overrides to false.
     #[serde(default = "default_true")]
     pub upload: bool,
+    /// Longest one flush spends uploading packs before publishing what it has (0 = no limit).
+    #[serde(default = "default_gha_flush_deadline_secs")]
+    pub flush_deadline_secs: u64,
 }
 
 fn default_gha_prefix() -> String {
@@ -109,6 +112,9 @@ fn default_gha_local_max() -> ByteSize {
 }
 fn default_gha_pack_size() -> ByteSize {
     ByteSize::mib(200)
+}
+fn default_gha_flush_deadline_secs() -> u64 {
+    240
 }
 fn default_gha_max_packs() -> usize {
     24

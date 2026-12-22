@@ -59,6 +59,8 @@ pub struct CacheStats {
     flush_packs_uploaded: AtomicU64,
     flush_blobs_uploaded: AtomicU64,
     flush_bytes_uploaded: AtomicU64,
+    flush_partial: AtomicU64,
+    dangling_ac_dropped: AtomicU64,
     compactions: AtomicU64,
     restore_ms: AtomicU64,
     restore_packs: AtomicU64,
@@ -98,6 +100,10 @@ pub struct StatsSnapshot {
     pub flush_blobs_uploaded: u64,
     pub flush_bytes_uploaded: u64,
     /// Flushes that rewrote the whole cache instead of appending packs.
+    /// Flushes that published only part of what was pending (see `FlushReport::partial`).
+    pub flush_partial: u64,
+    /// Action results hidden and removed because an output blob is not in the local store.
+    pub dangling_ac_dropped: u64,
     pub compactions: u64,
     pub restore_ms: u64,
     pub restore_packs: u64,
@@ -129,6 +135,11 @@ impl CacheStats {
         }
     }
 
+    /// An action result was withheld because an output blob is missing locally.
+    pub fn record_dangling_ac_dropped(&self) {
+        self.dangling_ac_dropped.fetch_add(1, Relaxed);
+    }
+
     pub fn record_restore(&self, r: RestoreOutcome) {
         self.restore_ms.fetch_add(r.elapsed_ms, Relaxed);
         self.restore_packs.fetch_add(r.packs, Relaxed);
@@ -150,6 +161,7 @@ impl CacheStats {
                 self.flush_bytes_uploaded
                     .fetch_add(r.bytes_uploaded, Relaxed);
                 self.compactions.fetch_add(r.compacted as u64, Relaxed);
+                self.flush_partial.fetch_add(r.partial as u64, Relaxed);
             }
             Err(_) => {
                 self.flush_failures.fetch_add(1, Relaxed);
@@ -175,6 +187,8 @@ impl CacheStats {
             flush_packs_uploaded: self.flush_packs_uploaded.load(Relaxed),
             flush_blobs_uploaded: self.flush_blobs_uploaded.load(Relaxed),
             flush_bytes_uploaded: self.flush_bytes_uploaded.load(Relaxed),
+            flush_partial: self.flush_partial.load(Relaxed),
+            dangling_ac_dropped: self.dangling_ac_dropped.load(Relaxed),
             compactions: self.compactions.load(Relaxed),
             restore_ms: self.restore_ms.load(Relaxed),
             restore_packs: self.restore_packs.load(Relaxed),
@@ -470,6 +484,24 @@ mod tests {
         assert_eq!((s.flush_packs_uploaded, s.compactions), (2, 1));
     }
 
+    #[test]
+    fn partial_flushes_and_dangling_action_results_are_counted() {
+        let stats = CacheStats::default();
+        stats.record_flush(
+            1,
+            &Ok(FlushReport {
+                partial: true,
+                ..Default::default()
+            }),
+        );
+        stats.record_flush(1, &Ok(FlushReport::default()));
+        stats.record_dangling_ac_dropped();
+        stats.record_dangling_ac_dropped();
+        let s = stats.snapshot();
+        assert_eq!((s.flush_partial, s.dangling_ac_dropped), (1, 2));
+        assert_eq!(s.flush_failures, 0, "a partial flush is not a failure");
+    }
+
     /// Pins the documented field names: renaming one breaks CI consumers.
     #[test]
     fn snapshot_json_keys_are_stable() {
@@ -480,8 +512,8 @@ mod tests {
         assert_eq!(
             keys.join(","),
             "ac_contains,ac_get,ac_puts,bytes_served,bytes_stored,cas_contains,cas_get,cas_puts,\
-             compactions,errors,flush_blobs_uploaded,flush_bytes_uploaded,flush_failures,flush_ms,\
-             flush_packs_uploaded,flushes,restore_blobs,restore_bytes,restore_degraded,restore_ms,\
+             compactions,dangling_ac_dropped,errors,flush_blobs_uploaded,flush_bytes_uploaded,\
+             flush_failures,flush_ms,flush_packs_uploaded,flush_partial,flushes,restore_blobs,restore_bytes,restore_degraded,restore_ms,\
              restore_packs,restore_packs_dropped,schema"
         );
         assert!(v["ac_get"]["hit_rate"].is_null());

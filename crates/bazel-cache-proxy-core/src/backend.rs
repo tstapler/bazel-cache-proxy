@@ -17,6 +17,15 @@ pub struct FlushReport {
     /// Published, but something may be missing from the manifest (e.g. a concurrent run kept
     /// hiding it); the next flush rewrites everything.
     pub incomplete: Option<String>,
+    /// Some packs could not be uploaded (service errors, `max_packs`, or the flush deadline).
+    /// What did upload is published and the rest stays pending for the next flush.
+    pub partial: bool,
+    /// Packs that failed to build or upload and were skipped.
+    pub packs_failed: u64,
+    /// Blobs left unpublished by this flush (still on local disk; the next flush retries).
+    pub blobs_pending: u64,
+    /// Human-readable reasons for `partial`, newest-first publication order notwithstanding.
+    pub warnings: Vec<String>,
 }
 
 /// Pluggable async storage backend for cache entries.
