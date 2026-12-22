@@ -191,7 +191,7 @@ impl ByteStream for ByteStreamService {
             .await
             .map_err(|e| match e {
                 crate::error::CacheError::TooLarge { .. } => {
-                    Status::resource_exhausted(e.to_string())
+                    Status::failed_precondition(e.to_string())
                 }
                 e => Status::internal(e.to_string()),
             })?;

@@ -28,6 +28,9 @@ impl Drop for TmpGuard {
     }
 }
 
+/// Streams with no declared size can each write up to `max_size`; only a few run at once.
+const MAX_UNKNOWN_SIZE_STREAMS: usize = 4;
+
 /// Filesystem backend. Unlink and rename run while holding the LRU lock (that is what keeps
 /// tracking and disk consistent), so the cache directory must be on a local disk: a slow or
 /// network filesystem makes `contains`/`get` queue behind those calls.
@@ -37,6 +40,8 @@ pub struct DiskBackend {
     current_size: Arc<AtomicU64>,
     lru: Arc<Mutex<LruCache<String, u64>>>,
     tmp_seq: AtomicU64,
+    /// Bounds the disk that streams of unknown size can claim at once.
+    unknown_size_streams: tokio::sync::Semaphore,
 }
 
 impl DiskBackend {
@@ -98,6 +103,7 @@ impl DiskBackend {
             current_size: Arc::new(AtomicU64::new(total_size)),
             lru: Arc::new(Mutex::new(lru)),
             tmp_seq: AtomicU64::new(0),
+            unknown_size_streams: tokio::sync::Semaphore::new(MAX_UNKNOWN_SIZE_STREAMS),
         })
     }
 
@@ -209,6 +215,16 @@ impl StorageBackend for DiskBackend {
         let writer = BufWriter::new(file);
         let mut hashing_writer = HashingWriter::new(writer);
 
+        // A declared size bounds the stream (a longer one is a mismatch anyway); an unknown size
+        // can only be bounded by the store limit, so those streams are rationed.
+        let _unknown_permit = if logical_size < 0 {
+            Some(self.unknown_size_streams.try_acquire().map_err(|_| {
+                CacheError::BackendUnavailable("too many uploads of unknown size in flight".into())
+            })?)
+        } else {
+            None
+        };
+        let declared_cap = (logical_size >= 0).then_some(needed);
         let mut buf = vec![0u8; 65536];
         let mut streamed = 0u64;
         loop {
@@ -219,8 +235,13 @@ impl StorageBackend for DiskBackend {
             if n == 0 {
                 break;
             }
-            // Covers an unknown or understated size: stop before the stream fills the disk.
             streamed += n as u64;
+            if declared_cap.is_some_and(|c| streamed > c) {
+                return Err(CacheError::SizeMismatch {
+                    expected: logical_size,
+                    actual: streamed as i64,
+                });
+            }
             if self.max_size > 0 && streamed > self.max_size {
                 return Err(CacheError::TooLarge {
                     size: streamed,
@@ -891,34 +912,101 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stream_longer_than_its_declared_size_cannot_exceed_the_store_limit() {
-        let (backend, dir) = make_backend(100).await;
-        let data = vec![4u8; 150];
+    async fn a_stream_longer_than_its_declared_size_stops_at_the_declared_size() {
+        let (backend, dir) = make_backend(1 << 20).await;
+        let data = vec![4u8; 500_000];
         let hash = {
             use sha2::Digest as _;
             format!("{:x}", sha2::Sha256::digest(&data))
+        };
+        // Counts what the backend consumes: a liar must not get the whole stream written.
+        let consumed = Arc::new(AtomicU64::new(0));
+        let r = backend
+            .put(
+                EntryKind::CAS,
+                &hash,
+                10,
+                Box::new(CountingReader(std::io::Cursor::new(data), consumed.clone())),
+            )
+            .await;
+        assert!(matches!(r, Err(CacheError::SizeMismatch { .. })), "{r:?}");
+        assert!(
+            consumed.load(Ordering::Relaxed) <= 65536,
+            "read past the first chunk"
+        );
+        assert_eq!(tmp_files(&dir), 0);
+    }
+
+    struct CountingReader(std::io::Cursor<Vec<u8>>, Arc<AtomicU64>);
+
+    impl AsyncRead for CountingReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            let r = std::pin::Pin::new(&mut self.0).poll_read(cx, buf);
+            self.1
+                .fetch_add((buf.filled().len() - before) as u64, Ordering::Relaxed);
+            r
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_few_unknown_size_streams_run_at_once() {
+        let (backend, _dir) = make_backend(1 << 20).await;
+        let backend = Arc::new(backend);
+        let mut held = vec![];
+        for i in 0..MAX_UNKNOWN_SIZE_STREAMS {
+            let (tx, rx) = tokio::io::duplex(64);
+            let b = backend.clone();
+            let hash = format!("{i:064x}");
+            held.push((
+                tx,
+                tokio::spawn(async move { b.put(EntryKind::CAS, &hash, -1, Box::new(rx)).await }),
+            ));
+        }
+        for _ in 0..200 {
+            if backend.unknown_size_streams.available_permits() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let (_, r) = try_put_unknown(&backend, b"extra").await;
+        assert!(matches!(r, Err(CacheError::BackendUnavailable(_))), "{r:?}");
+        drop(held);
+    }
+
+    async fn try_put_unknown(
+        backend: &DiskBackend,
+        data: &[u8],
+    ) -> (String, Result<(), CacheError>) {
+        let hash = {
+            use sha2::Digest as _;
+            format!("{:x}", sha2::Sha256::digest(data))
         };
         let r = backend
             .put(
                 EntryKind::CAS,
                 &hash,
-                50,
-                Box::new(std::io::Cursor::new(data)),
+                -1,
+                Box::new(std::io::Cursor::new(data.to_vec())),
             )
             .await;
-        assert!(matches!(r, Err(CacheError::TooLarge { .. })), "{r:?}");
-        assert_eq!(tmp_files(&dir), 0);
+        (hash, r)
     }
 
     #[tokio::test]
-    async fn eviction_that_cannot_make_room_because_of_drift_evicts_nothing() {
+    async fn counter_drift_is_resynced_instead_of_rejecting_blobs_that_fit() {
         let (backend, _dir) = make_backend(100).await;
         let a = put_bytes(&backend, EntryKind::CAS, &[1u8; 30]).await;
-        // Counter drifted far above what the tracked entries hold: no victim set can satisfy it.
+        // Counter drifted far above what the tracked entries hold.
         backend.current_size.store(10_000, Ordering::Relaxed);
-        let (_, r) = try_put(&backend, &[2u8; 50]).await;
-        assert!(matches!(r, Err(CacheError::TooLarge { .. })), "{r:?}");
+        let (b, r) = try_put(&backend, &[2u8; 50]).await;
+        r.unwrap();
         assert!(present(&backend, &a, 30).await);
-        assert_eq!(backend.tracked_entries().await, 1);
+        assert!(present(&backend, &b, 50).await);
+        assert_eq!(backend.current_size(), 80);
     }
 }

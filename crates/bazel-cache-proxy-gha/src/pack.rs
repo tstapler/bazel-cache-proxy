@@ -127,6 +127,19 @@ impl PackConfig {
         Ok(())
     }
 
+    /// Blobs between `max_local_bytes` and `blob_limit()` are rejected with 413 on upload (the
+    /// local store cannot hold them), so the larger limit never takes effect.
+    fn blob_limit_warning(&self) -> Option<String> {
+        (self.blob_limit() > self.max_local_bytes).then(|| {
+            format!(
+                "max_blob_bytes/max_pack_bytes allow blobs of {} bytes but max_local_bytes is {}: \
+                 larger blobs are rejected with HTTP 413 and never persisted",
+                self.blob_limit(),
+                self.max_local_bytes
+            )
+        })
+    }
+
     /// The effective per-blob persistence limit.
     fn blob_limit(&self) -> u64 {
         self.max_blob_bytes.max(self.max_pack_bytes)
@@ -263,6 +276,9 @@ impl PackBackend {
                 "max_local_bytes / max_pack_bytes exceeds max_packs: a full cache will be \
                  republished on every run; raise max_packs or max_pack_bytes"
             );
+        }
+        if let Some(w) = cfg.blob_limit_warning() {
+            warn!("{w}");
         }
         let started = std::time::Instant::now();
         let mut state = State {
@@ -2441,6 +2457,15 @@ mod tests {
         let report = b.flush().await.unwrap();
         assert!(!report.partial);
         assert!(t.count() > 0, "the surviving blob was not published");
+    }
+
+    #[test]
+    fn a_blob_limit_above_the_local_store_is_flagged() {
+        let d = TempDir::new().unwrap();
+        let mut c = cfg(&d, "1-1");
+        assert!(c.blob_limit_warning().is_none());
+        c.max_local_bytes = c.blob_limit() - 1;
+        assert!(c.blob_limit_warning().is_some());
     }
 
     #[tokio::test]

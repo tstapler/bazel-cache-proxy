@@ -29,32 +29,32 @@ pub async fn evict_to_fit(
     }
     let mut lru = lru.lock().await;
     let replaced = lru.peek(key).copied().unwrap_or(0);
-    let projected = current_size
-        .load(Ordering::Relaxed)
-        .saturating_sub(replaced)
-        .saturating_add(needed);
-    let mut to_free = projected.saturating_sub(max_size);
-    if to_free == 0 {
-        return Ok(());
-    }
-    // Plan first: an unsatisfiable request must leave the store untouched.
-    let mut victims = Vec::new();
-    for (k, size) in lru.iter().rev() {
-        if k == key {
-            continue;
+    let mut victims = plan(
+        &lru,
+        key,
+        current_size.load(Ordering::Relaxed),
+        replaced,
+        needed,
+        max_size,
+    );
+    if victims.is_none() {
+        // Only counter drift can make an otherwise-fitting blob unsatisfiable: the tracked entries
+        // are the ground truth, so resync rather than reject every later blob.
+        let tracked: u64 = lru.iter().map(|(_, s)| *s).sum();
+        let counted = current_size.swap(tracked, Ordering::Relaxed);
+        if counted != tracked {
+            tracing::warn!(counted, tracked, "eviction: size counter drifted, resynced");
         }
-        victims.push(k.clone());
-        to_free = to_free.saturating_sub(*size);
-        if to_free == 0 {
-            break;
-        }
+        victims = plan(&lru, key, tracked, replaced, needed, max_size);
     }
-    if to_free > 0 {
+    // Unsatisfiable even with every other entry gone is unreachable once `needed <= max_size`,
+    // but must still leave the store untouched.
+    let Some(victims) = victims else {
         return Err(CacheError::TooLarge {
             size: needed,
             max: max_size,
         });
-    }
+    };
     for victim in victims {
         let path = root.join(victim.replace('/', std::path::MAIN_SEPARATOR_STR));
         match std::fs::remove_file(&path) {
@@ -72,6 +72,34 @@ pub async fn evict_to_fit(
         }
     }
     Ok(())
+}
+
+/// The oldest entries (never `key`) whose removal makes `needed` bytes fit, or `None` if even
+/// removing all of them does not.
+fn plan(
+    lru: &LruCache<String, u64>,
+    key: &str,
+    current: u64,
+    replaced: u64,
+    needed: u64,
+    max_size: u64,
+) -> Option<Vec<String>> {
+    let mut to_free = current
+        .saturating_sub(replaced)
+        .saturating_add(needed)
+        .saturating_sub(max_size);
+    let mut victims = Vec::new();
+    for (k, size) in lru.iter().rev() {
+        if to_free == 0 {
+            break;
+        }
+        if k == key {
+            continue;
+        }
+        victims.push(k.clone());
+        to_free = to_free.saturating_sub(*size);
+    }
+    (to_free == 0).then_some(victims)
 }
 
 /// Subtracts without wrapping: if accounting ever drifted below `n`, a wrap to ~2^64 would make

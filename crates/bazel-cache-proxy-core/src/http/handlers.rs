@@ -5,6 +5,7 @@ use axum::{
     response::IntoResponse,
 };
 use futures::TryStreamExt;
+use std::sync::Arc;
 use tokio::io::BufReader;
 use tokio_util::io::ReaderStream;
 
@@ -83,10 +84,16 @@ pub async fn put_cache(
 
     use tokio_util::io::StreamReader;
     let reader = StreamReader::new(stream.map_err(|e| std::io::Error::other(e.to_string())));
+    let unread = Arc::new(std::sync::Mutex::new(reader));
 
     match state
         .backend
-        .put(key.kind, &key.hash, size, Box::new(reader))
+        .put(
+            key.kind,
+            &key.hash,
+            size,
+            Box::new(SharedReader(unread.clone())),
+        )
         .await
     {
         Ok(()) => {
@@ -105,9 +112,10 @@ pub async fn put_cache(
             format!("size mismatch: expected {expected}, got {actual}"),
         )
             .into_response(),
-        // Never retriable: the same blob will not fit next time either. Bazel counts it as a
-        // failed upload of this blob only.
+        // Bazel does not retry a 413 (permanent failure) but still counts it toward its circuit
+        // breaker. Not 200: an action result could then reference a blob that was dropped.
         Err(e @ CacheError::TooLarge { .. }) => {
+            drain_body(&unread).await;
             (StatusCode::PAYLOAD_TOO_LARGE, e.to_string()).into_response()
         }
         Err(CacheError::BackendUnavailable(msg)) => {
@@ -115,6 +123,33 @@ pub async fn put_cache(
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+}
+
+/// The request body, shared so the handler can still reach what a rejected put left unread.
+struct SharedReader<R>(Arc<std::sync::Mutex<R>>);
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for SharedReader<R> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let mut r = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        std::pin::Pin::new(&mut *r).poll_read(cx, buf)
+    }
+}
+
+/// Most of a rejected upload's body that is read and discarded, and for how long.
+const DRAIN_LIMIT_BYTES: u64 = 1 << 30;
+const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Reads off what the backend left unread so the client finishes sending and sees the 413,
+/// instead of a connection reset (which Bazel treats as transient and retries).
+async fn drain_body<R: tokio::io::AsyncRead + Unpin>(body: &Arc<std::sync::Mutex<R>>) {
+    let mut limited = tokio::io::AsyncReadExt::take(SharedReader(body.clone()), DRAIN_LIMIT_BYTES);
+    let mut sink = tokio::io::sink();
+    let drain = tokio::io::copy(&mut limited, &mut sink);
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, drain).await;
 }
 
 fn record_lookup(op: &'static str, kind: crate::entry_kind::EntryKind, hit: bool) {
@@ -516,5 +551,43 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_upload_is_drained_so_the_client_sees_413_not_a_reset() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let app = build_router(Arc::new(TooLargeStub), None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let body_len = 64usize << 20;
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "PUT /cache/cas/{} HTTP/1.1\r\nHost: x\r\nContent-Length: {body_len}\r\n\r\n",
+            "a".repeat(64)
+        );
+        sock.write_all(head.as_bytes()).await.unwrap();
+        let (mut rd, mut wr) = sock.into_split();
+        let writer = tokio::spawn(async move {
+            let chunk = vec![0u8; 1 << 20];
+            for _ in 0..(body_len >> 20) {
+                wr.write_all(&chunk).await?;
+            }
+            std::io::Result::Ok(())
+        });
+        let mut resp = Vec::new();
+        rd.read_to_end(&mut resp)
+            .await
+            .expect("connection reset while reading the response");
+        assert!(
+            resp.starts_with(b"HTTP/1.1 413"),
+            "{:?}",
+            String::from_utf8_lossy(&resp[..40.min(resp.len())])
+        );
+        writer
+            .await
+            .unwrap()
+            .expect("client write failed: connection closed mid-upload");
     }
 }
