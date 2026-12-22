@@ -1,0 +1,21 @@
+[package]
+name = "bazel-cache-proxy-e2e"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Fake GitHub Actions cache service for the end-to-end Bazel scenarios (not published)"
+repository = "https://github.com/tstapler/bazel-cache-proxy"
+publish = false
+
+[[bin]]
+name = "fake-gha"
+path = "src/main.rs"
+
+[dependencies]
+axum = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+bytes = { workspace = true }

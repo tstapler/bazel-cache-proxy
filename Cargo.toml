@@ -7,6 +7,7 @@ members = [
     "crates/bazel-cache-proxy-gha",
     "crates/bazel-cache-proxy-sqlite",
     "crates/bazel-cache-proxy",
+    "crates/bazel-cache-proxy-e2e",
 ]
 resolver = "2"
 

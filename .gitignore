@@ -3,3 +3,4 @@ target/
 lcov.info
 .DS_Store
 /tests/bazel-smoke/bazel-*
+/tests/bazel-e2e/bazel-*

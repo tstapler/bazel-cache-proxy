@@ -1,0 +1,141 @@
+name: E2E Bazel scenarios
+
+# Real Bazel (bazelisk, 9.3.1) against the real proxy binary, with the GitHub Actions cache service
+# replaced by crates/bazel-cache-proxy-e2e's fake (fault injection, REST endpoints for the cache
+# pruner). One job per scenario in scripts/e2e/; every assertion reads Bazel's build event
+# protocol or the proxy's /admin/stats. A second set of jobs runs the same round trip against the
+# REAL Actions cache under a unique `exp-e2e-<run>-<attempt>` prefix. See
+# docs/how-to/run-e2e-scenarios.md.
+#
+# The live-cache jobs (real-gha) write about 400 MiB each to the repository's shared 10 GB Actions
+# cache, so they never run on pull requests: only nightly, on manual dispatch and on pushes to main.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '41 4 * * *'
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'scripts/e2e/**'
+      - 'tests/bazel-e2e/**'
+      - '.github/workflows/e2e-bazel.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-bazel-${{ github.ref }}
+  # A cancelled live-cache run would skip cleanup; only pull requests (which have no such jobs) cancel.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --release -p bazel-cache-proxy -p bazel-cache-proxy-e2e
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: e2e-binaries
+          path: |
+            target/release/bazel-cache-proxy
+            target/release/fake-gha
+          if-no-files-found: error
+
+  scenario:
+    name: ${{ matrix.scenario }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario:
+          - 00-harness-controls
+          - 01-cold-warm
+          - 02-degraded-restore
+          - 03-flush-under-failure
+          - 04-concurrent-writers
+          - 05-pruner-current
+          - 05-pruner-legacy
+          - 06-shutdown-flush
+          - 07-pr-readonly
+          - 08-eviction-pressure
+          - 09-oversized-blob
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: e2e-binaries
+          path: bin
+      - run: chmod +x bin/bazel-cache-proxy bin/fake-gha
+      - name: Run ${{ matrix.scenario }}
+        env:
+          PROXY_BIN: bin/bazel-cache-proxy
+          FAKE_BIN: bin/fake-gha
+          E2E_ROOT: ${{ runner.temp }}/e2e
+          E2E_REQUIRE_PRUNER: '1'
+        run: scripts/e2e/run.sh "${{ matrix.scenario }}"
+      - name: Proxy and Bazel logs
+        if: failure()
+        run: |
+          for f in "$RUNNER_TEMP"/e2e/*/proxy-*.log "$RUNNER_TEMP"/e2e/*/bazel-*.log; do
+            echo "::group::$f"; tail -n 60 "$f"; echo "::endgroup::"
+          done
+
+  # The same cold/warm round trip as 01, on the live Actions cache service (which only exists
+  # inside a job). The prefix is unique per run, so the cold phase is genuinely cold.
+  real-gha:
+    name: real Actions cache (${{ matrix.phase }})
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      max-parallel: 1 # cold must finish before warm starts
+      matrix:
+        phase: [cold, warm]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: e2e-binaries
+          path: bin
+      - run: chmod +x bin/bazel-cache-proxy
+      # run: steps do not receive the cache credentials; this action exports them.
+      - uses: crazy-max/ghaction-github-runtime@3cb05d89e1f492524af3d41a1c98c83bc3025124 # v3
+      - name: Round trip through the real cache (${{ matrix.phase }})
+        env:
+          PROXY_BIN: bin/bazel-cache-proxy
+          E2E_ROOT: ${{ runner.temp }}/e2e
+          PHASE: ${{ matrix.phase }}
+          PREFIX: exp-e2e-${{ github.run_id }}
+        run: scripts/e2e/real-gha.sh "$PHASE" "$PREFIX"
+
+  cleanup:
+    needs: [build, real-gha]
+    if: always() && needs.real-gha.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    steps:
+      - name: Delete this run's cache entries
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PREFIX: exp-e2e-${{ github.run_id }}
+        run: |
+          gh cache list --key "$PREFIX" --limit 100 --json key --jq '.[].key' \
+            | xargs -r -n1 gh cache delete
