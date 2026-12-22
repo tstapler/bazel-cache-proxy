@@ -67,7 +67,7 @@ line at shutdown give hit rates, bytes and flush/restore timings; see [docs/refe
 
 ## Security defaults
 
-Loopback bind only (`127.0.0.1:9090` HTTP, `:9091` gRPC), no authentication. The runtime token
+Loopback bind only (`127.0.0.1:9090` HTTP, `:9091` gRPC), no authentication. That includes `/admin/flush` and `/admin/stats`: keep `http_addr` on loopback. The runtime token
 and signed storage URLs are never logged. See [SECURITY.md](SECURITY.md).
 
 ## Limitations

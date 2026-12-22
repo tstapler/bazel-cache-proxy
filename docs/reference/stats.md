@@ -34,3 +34,5 @@ process lifetime and both protocols (HTTP and gRPC).
 
 A restore that fails outright serves a cold cache and is reported by a warning in the log, not
 by these counters.
+
+`/admin/*` endpoints are unauthenticated; leave `http_addr` bound to loopback.
