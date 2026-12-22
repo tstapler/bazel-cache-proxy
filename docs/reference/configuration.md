@@ -50,7 +50,7 @@ cache to rewrite needs more than `max_packs` packs, the oldest packs are left ou
 (blobs not published, still on local disk) and `warnings` (one reason per failed pack). If no
 pack at all could be published the answer is `503` (or `500` for a local I/O error) with the
 reason in the body and in the proxy log (`flush failed: ...`); use `curl --fail-with-body` to see
-it. A blob whose own single-blob pack fails three uploads with a permanent error (not a network or disk error) is quarantined for 10 minutes: it stays in the local cache and is served, but is not published (logged as `quarantined`; `blobs_quarantined` in the flush report and in [stats](stats.md)). A blob already in the published chain is never kept out of a rewrite. A rewrite that only partly succeeds keeps the packs it would have replaced, and the next
+it. A blob whose own single-blob pack fails three uploads with an error that names the blob (HTTP 400, 413 or 422; not 401, 403, 429, network or disk errors) is quarantined for 10 minutes: it stays in the local cache and is served, but is not published (logged as `quarantined`; `blobs_quarantined` in the flush report and in [stats](stats.md)). A blob already in the published chain is never kept out of a rewrite. A rewrite that only partly succeeds keeps the packs it would have replaced, and the next
 flush repeats the whole rewrite.
 
 ## Dangling action results

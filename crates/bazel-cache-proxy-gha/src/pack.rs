@@ -1046,6 +1046,18 @@ fn vet_acs(root: &Path, acs: Blobs, in_chain: &HashSet<String>, max_blob: u64) -
     triage_ac(&judge, acs)
 }
 
+/// Whether an upload error says something about the blob itself (rejected as malformed or too
+/// large) rather than about our credentials, quota or the service: 401, 403 and 429 clear up
+/// without the blob changing, and network or server errors never name the blob.
+fn permanent_for_blob(e: &CacheError) -> bool {
+    match e {
+        CacheError::Internal(m) => ["HTTP 400", "HTTP 413", "HTTP 422"]
+            .iter()
+            .any(|c| m.contains(c)),
+        _ => false,
+    }
+}
+
 /// Orders blobs so that what is published first is what a build needs most: CAS blobs before
 /// action results (so a cut-off flush does not publish results whose outputs are missing),
 /// newest first within each. A blob that cannot be read sorts last.
@@ -1666,7 +1678,7 @@ impl PackBackend {
     async fn note_solo_failure(&self, blob: &(EntryKind, String), err: &CacheError) {
         // Only a refusal that will not change counts; a network or disk error says nothing
         // about this blob.
-        if !matches!(err, CacheError::Internal(_)) {
+        if !permanent_for_blob(err) {
             return;
         }
         let mut st = self.state.lock().await;
@@ -1912,10 +1924,12 @@ impl PackBackend {
         };
         let mut requeue: Blobs = Vec::new();
         let mut partial_rewrite = false;
+        let mut unchanged = false;
 
         // A restored pack can be evicted while the build runs. The blobs it held are still on
         // local disk, so rewrite them instead of publishing a chain with a hole.
         let (packs, gone) = self.split_visible(packs, &budget).await;
+        let had_gone = !gone.is_empty();
         let mut force = force_compact;
         if !gone.is_empty() {
             warn!(
@@ -1984,7 +1998,10 @@ impl PackBackend {
                 // blob fit): replacing the chain with it would wipe the published cache.
                 compact = false;
                 report.compacted = false;
-                partial_rewrite = true;
+                // With nothing lost or changed there is nothing to republish, and no reason
+                // to ask for another rewrite: it would find the same nothing.
+                unchanged = !degraded && !had_gone;
+                partial_rewrite = !unchanged;
                 report
                     .warnings
                     .push("the rewrite produced no packs; kept the existing chain".into());
@@ -2052,7 +2069,7 @@ impl PackBackend {
         }
         let deferred: HashSet<_> = deferred.into_iter().collect();
 
-        if uploaded.is_empty() && !compact && !degraded && !force {
+        if uploaded.is_empty() && !compact && !degraded && (!force || unchanged) {
             // Nothing of ours to publish (e.g. only action results waiting for their outputs).
             report.blobs_pending = requeue.len() as u64;
             report.partial = report.packs_failed > 0 || !report.warnings.is_empty();
@@ -2233,6 +2250,8 @@ mod tests {
         fail_saves: StdMutex<Option<FailPredicate>>,
         /// Failures are transient (`BackendUnavailable`) instead of permanent (`Internal`).
         fail_transient: bool,
+        /// HTTP status named by a permanent failure (default 403).
+        fail_http: Option<u16>,
         /// Delay every save, to make a flush take measurable time.
         save_delay: Option<std::time::Duration>,
         /// Every key a save was attempted for, failed or not.
@@ -2294,7 +2313,10 @@ mod tests {
                     return Err(if self.fail_transient {
                         CacheError::BackendUnavailable("CreateCacheEntry: HTTP 503".into())
                     } else {
-                        CacheError::Internal("CreateCacheEntry: HTTP 403".into())
+                        CacheError::Internal(format!(
+                            "CreateCacheEntry: HTTP {}",
+                            self.fail_http.unwrap_or(403)
+                        ))
                     });
                 }
             }
@@ -5127,7 +5149,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_blob_whose_own_pack_keeps_failing_is_quarantined() {
-        let t = Arc::new(FakeTransport::default());
+        let t = Arc::new(FakeTransport {
+            fail_http: Some(413),
+            ..Default::default()
+        });
         // The newest blob is the poison one: its pack (index 0) always fails.
         *t.fail_saves.lock().unwrap() = Some(|k| k.contains("-pack-") && k.ends_with("-0"));
         let d = TempDir::new().unwrap();
@@ -5375,7 +5400,10 @@ mod tests {
         assert!(b.state.lock().await.quarantined.is_empty());
 
         // Permanent ones do, and the count is reported.
-        let t = Arc::new(FakeTransport::default());
+        let t = Arc::new(FakeTransport {
+            fail_http: Some(413),
+            ..Default::default()
+        });
         *t.fail_saves.lock().unwrap() = Some(|k| k.ends_with("-0") && !k.contains("-f4-"));
         let d = TempDir::new().unwrap();
         let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
@@ -5483,5 +5511,375 @@ mod tests {
         }
         let st = b.state.lock().await;
         assert!(!st.new_blobs.contains(&(EntryKind::AC, ac)), "held forever");
+    }
+
+    // ---- round 3 ----
+
+    #[tokio::test]
+    async fn only_errors_that_name_the_blob_quarantine_it() {
+        for (code, quarantined) in [
+            (401, false),
+            (403, false),
+            (429, false),
+            (400, true),
+            (413, true),
+            (422, true),
+        ] {
+            let t = Arc::new(FakeTransport {
+                fail_http: Some(code),
+                ..Default::default()
+            });
+            *t.fail_saves.lock().unwrap() =
+                Some(|k| k.ends_with("-f1-0") || k.ends_with("-f2-0") || k.ends_with("-f3-0"));
+            let d = TempDir::new().unwrap();
+            let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+            put_packs(&b, 2, &d, 40).await;
+            for _ in 0..MAX_BLOB_FAILURES {
+                let _ = b.flush().await;
+            }
+            assert_eq!(
+                !b.state.lock().await.quarantined.is_empty(),
+                quarantined,
+                "HTTP {code}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_with_nothing_to_upload_does_not_republish_the_manifest_every_flush() {
+        let t = Arc::new(FakeTransport::default());
+        let (b1, d1) = restored(&t, "1-1").await;
+        let hs = put_packs(&b1, 2, &d1, 41).await;
+        put_raw(&b1, EntryKind::AC, "ac", ac_for(&hs)).await;
+        b1.flush().await.unwrap();
+
+        let d2 = TempDir::new().unwrap();
+        let mut b2 = PackBackend::open(cfg(&d2, "2-1"), t.clone()).await.unwrap();
+        b2.cfg.max_packs = 1; // bypasses validation: the rewrite finds nothing it may upload
+        b2.state.lock().await.force_compact = true;
+        let manifests = |t: &FakeTransport| {
+            t.entries
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| k.contains("-manifest-"))
+                .count()
+        };
+        let before = manifests(&t);
+        b2.flush().await.unwrap();
+        b2.flush().await.unwrap();
+        assert_eq!(
+            manifests(&t),
+            before,
+            "identical manifests were republished"
+        );
+        assert!(
+            !b2.state.lock().await.force_compact,
+            "asked for the same pointless rewrite again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_merged_pack_requeues_its_blobs_and_not_the_results_that_still_got_out() {
+        let t = Arc::new(FakeTransport::default());
+        // Pack 0 is the big newest blob; pack 1 is the small oldest blob plus the action result.
+        *t.fail_saves.lock().unwrap() = Some(|k| k.ends_with("-f1-1"));
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        let big = put_packs(&b, 1, &d, 42).await;
+        let small = put(&b, EntryKind::CAS, b"small output").await;
+        std::fs::File::options()
+            .write(true)
+            .open(d.path().join("CAS").join(&small))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(10))
+            .unwrap();
+        // Names the blob of the pack that goes out, so it is publishable on its own.
+        let ac = put_raw(&b, EntryKind::AC, "ac", ac_for(&big)).await;
+        let r = b.flush().await.unwrap();
+        assert!(r.partial, "{r:?}");
+        let st = b.state.lock().await;
+        assert!(
+            st.new_blobs.contains(&(EntryKind::CAS, small.clone())),
+            "the failed blob is requeued"
+        );
+        assert!(
+            !st.new_blobs.contains(&(EntryKind::AC, ac.clone())),
+            "the action result was published in a pack of its own and must not be sent again"
+        );
+        drop(st);
+        let (b2, _d2) = restored(&t, "2-1").await;
+        assert!(read(&b2, EntryKind::AC, &ac).await.is_some());
+        assert!(read(&b2, EntryKind::CAS, &small).await.is_none());
+    }
+    // ---- property test: random runs, failures and crashes converge without dangling results ----
+    // Seeds: R3_SEEDS (default 20). R3_EVICT=1 also evicts published packs at random and skips
+    // the no-loss checks. R3_MAXPACKS sets max_packs (default 4).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    struct Flaky {
+        inner: FakeTransport,
+        fail_pct: std::sync::atomic::AtomicU64,
+        internal: std::sync::atomic::AtomicBool,
+        rng: StdMutex<Rng>,
+    }
+
+    #[async_trait]
+    impl CacheTransport for Flaky {
+        async fn restore(
+            &self,
+            k: &str,
+            p: &[String],
+        ) -> Result<Option<RestoredEntry>, CacheError> {
+            self.inner.restore(k, p).await
+        }
+        async fn exists(&self, k: &str) -> Result<bool, CacheError> {
+            self.inner.exists(k).await
+        }
+        async fn save(&self, key: &str, data: Vec<u8>) -> Result<SaveOutcome, CacheError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let pct = self.fail_pct.load(SeqCst);
+            if pct > 0 && self.rng.lock().unwrap().below(100) < pct {
+                return Err(if self.internal.load(SeqCst) {
+                    CacheError::Internal("HTTP 413".into())
+                } else {
+                    CacheError::BackendUnavailable("HTTP 503".into())
+                });
+            }
+            self.inner.save(key, data).await
+        }
+    }
+
+    fn local_set(b: &PackBackend) -> Vec<(EntryKind, String)> {
+        PackBackend::list_local(&b.cfg.root)
+    }
+
+    async fn ac_outputs(b: &PackBackend, h: &str) -> Vec<String> {
+        let mut r = b.local.get(EntryKind::AC, h, -1).await.unwrap().unwrap();
+        let mut v = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut r, &mut v)
+            .await
+            .unwrap();
+        ActionResult::decode(v.as_slice())
+            .unwrap()
+            .output_files
+            .into_iter()
+            .filter_map(|o| o.digest.map(|d| d.hash))
+            .collect()
+    }
+
+    async fn one_seed(seed: u64, max_packs: usize, evict: bool) -> Result<(), String> {
+        let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+        let t = Arc::new(Flaky {
+            inner: FakeTransport::default(),
+            fail_pct: 0.into(),
+            internal: std::sync::atomic::AtomicBool::new(false),
+            rng: StdMutex::new(Rng(seed ^ 0xABCDEF | 1)),
+        });
+        let mut prev_restored: HashSet<String> = HashSet::new();
+        let mut counter = 0u64;
+        for run in 0..6 {
+            let d = TempDir::new().unwrap();
+            let mut c = cfg(&d, &format!("{run}-1"));
+            c.max_packs = max_packs;
+            c.max_pack_bytes = 1 << 20;
+            let b = PackBackend::open(c, t.clone()).await.unwrap();
+            // invariant A on restore
+            for (k, h) in local_set(&b) {
+                if k == EntryKind::AC {
+                    for o in ac_outputs(&b, &h).await {
+                        if !local_set(&b).contains(&(EntryKind::CAS, o.clone())) {
+                            return Err(format!(
+                                "seed {seed} run {run}: restored AC {h} lacks blob {o}"
+                            ));
+                        }
+                    }
+                }
+            }
+            if !evict {
+                let now: HashSet<String> = local_set(&b).into_iter().map(|x| x.1).collect();
+                for h in &prev_restored {
+                    if !now.contains(h) {
+                        return Err(format!("seed {seed} run {run}: lost published blob {h}"));
+                    }
+                }
+            }
+            let ops = 3 + rng.below(25);
+            for _ in 0..ops {
+                counter += 1;
+                match rng.below(10) {
+                    0..=4 => {
+                        let n = 1 + rng.below(3000) as usize;
+                        let mut data = noise(n);
+                        data.extend_from_slice(&counter.to_le_bytes());
+                        put(&b, EntryKind::CAS, &data).await;
+                    }
+                    5..=7 => {
+                        let cas: Vec<_> = local_set(&b)
+                            .into_iter()
+                            .filter(|x| x.0 == EntryKind::CAS)
+                            .collect();
+                        if cas.is_empty() {
+                            continue;
+                        }
+                        let k = 1 + rng.below(3) as usize;
+                        let mut outs = Vec::new();
+                        for _ in 0..k {
+                            let h = cas[rng.below(cas.len() as u64) as usize].1.clone();
+                            outs.push(h);
+                        }
+                        let o: Vec<(&str, i64)> = outs.iter().map(|h| (h.as_str(), 1i64)).collect();
+                        put_raw(
+                            &b,
+                            EntryKind::AC,
+                            &format!("ac{counter}"),
+                            action_result(&o),
+                        )
+                        .await;
+                    }
+                    8 => {
+                        t.fail_pct
+                            .store(rng.below(100), std::sync::atomic::Ordering::SeqCst);
+                        t.internal
+                            .store(rng.below(2) == 0, std::sync::atomic::Ordering::SeqCst);
+                        let _ = b.flush().await;
+                    }
+                    _ => {
+                        if evict {
+                            let mut e = t.inner.entries.lock().unwrap();
+                            let packs: Vec<usize> = e
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, (k, _))| k.contains("-pack-"))
+                                .map(|(i, _)| i)
+                                .collect();
+                            if !packs.is_empty() && rng.below(3) == 0 {
+                                let i = packs[rng.below(packs.len() as u64) as usize];
+                                e.remove(i);
+                            }
+                        }
+                    }
+                }
+            }
+            if rng.below(3) == 0 {
+                // crash: no final flush
+                let r = restored_set(&t, max_packs).await;
+                prev_restored = r;
+                continue;
+            }
+            // failures stop; convergence
+            t.fail_pct.store(0, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..5 {
+                b.flush()
+                    .await
+                    .map_err(|e| format!("seed {seed}: clean flush err {e}"))?;
+            }
+            let loc = local_set(&b);
+            let fresh = TempDir::new().unwrap();
+            let mut c2 = cfg(&fresh, "z-9");
+            c2.max_packs = max_packs;
+            let rb = PackBackend::open(c2, t.clone()).await.unwrap();
+            let rest = local_set(&rb);
+            let n_packs = {
+                let e = t.inner.entries.lock().unwrap();
+                e.iter()
+                    .rev()
+                    .find(|(k, _)| k.contains("-manifest-"))
+                    .map_or(0, |(_, d)| {
+                        serde_json::from_slice::<Manifest>(d).unwrap().packs.len()
+                    })
+            };
+            if !evict && n_packs < max_packs {
+                for x in &loc {
+                    if x.0 == EntryKind::CAS && !rest.contains(x) {
+                        let st = b.state.lock().await;
+                        let q = st.quarantined.keys().any(|k| k.1 == x.1);
+                        if q {
+                            continue;
+                        }
+                        return Err(format!("seed {seed} run {run}: CAS {} not converged; new_blobs={} force={} degraded={} failures={:?} deferred={:?}", x.1, st.new_blobs.len(), st.force_compact, st.degraded, st.blob_failures.len(), st.deferred_age.len()));
+                    }
+                }
+                for x in &loc {
+                    if x.0 == EntryKind::AC {
+                        let outs = ac_outputs(&b, &x.1).await;
+                        let qh: Vec<String> = b
+                            .state
+                            .lock()
+                            .await
+                            .quarantined
+                            .keys()
+                            .map(|k| k.1.clone())
+                            .collect();
+                        let ok = outs
+                            .iter()
+                            .all(|o| loc.contains(&(EntryKind::CAS, o.clone())) && !qh.contains(o));
+                        if ok && !rest.contains(x) {
+                            return Err(format!(
+                                "seed {seed} run {run}: AC {} starved (packs {n_packs})",
+                                x.1
+                            ));
+                        }
+                    }
+                }
+            }
+            for (k, h) in &rest {
+                if *k == EntryKind::AC {
+                    for o in ac_outputs(&rb, h).await {
+                        if !rest.contains(&(EntryKind::CAS, o.clone())) {
+                            return Err(format!(
+                                "seed {seed} run {run}: published AC {h} lacks blob {o}"
+                            ));
+                        }
+                    }
+                }
+            }
+            prev_restored = rest.into_iter().map(|x| x.1).collect();
+        }
+        Ok(())
+    }
+
+    async fn restored_set(t: &Arc<Flaky>, max_packs: usize) -> HashSet<String> {
+        let fresh = TempDir::new().unwrap();
+        let mut c2 = cfg(&fresh, "y-9");
+        c2.max_packs = max_packs;
+        let rb = PackBackend::open(c2, t.clone()).await.unwrap();
+        local_set(&rb).into_iter().map(|x| x.1).collect()
+    }
+
+    #[tokio::test]
+    async fn random_runs_with_failures_and_crashes_converge() {
+        let n: u64 = std::env::var("R3_SEEDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20);
+        let evict = std::env::var("R3_EVICT").is_ok();
+        let mp: usize = std::env::var("R3_MAXPACKS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4);
+        let mut errs = Vec::new();
+        for s in 1..=n {
+            if let Err(e) = one_seed(s, mp, evict).await {
+                errs.push(e);
+            }
+        }
+        assert!(
+            errs.is_empty(),
+            "{} failures:\n{}",
+            errs.len(),
+            errs.iter().take(10).cloned().collect::<Vec<_>>().join("\n")
+        );
     }
 }
