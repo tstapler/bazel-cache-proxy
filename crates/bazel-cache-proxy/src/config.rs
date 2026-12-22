@@ -99,6 +99,69 @@ pub struct GhaConfig {
     /// Publish new blobs on flush. `BAZEL_CACHE_PROXY_UPLOAD=false` overrides to false.
     #[serde(default = "default_true")]
     pub upload: bool,
+    /// Longest one flush spends uploading packs before publishing what it has. Unset means
+    /// 240, lowered to fit `shutdown_flush_timeout_secs` (see [`GhaConfig::flush_deadline`]).
+    /// An explicit value must leave `FLUSH_DEADLINE_MARGIN_SECS` of that timeout for the
+    /// visibility probes and the manifest publish; `0` (no limit) is rejected.
+    #[serde(default)]
+    pub flush_deadline_secs: Option<u64>,
+}
+
+/// Time the shutdown flush keeps after the upload deadline for `wait_visible` and the manifest.
+pub const FLUSH_DEADLINE_MARGIN_SECS: u64 = 30;
+const DEFAULT_FLUSH_DEADLINE_SECS: u64 = 240;
+
+impl GhaConfig {
+    /// The upload deadline in seconds given the shutdown flush timeout.
+    pub fn flush_deadline(&self, shutdown_timeout_secs: u64) -> u64 {
+        let room = shutdown_timeout_secs
+            .saturating_sub(FLUSH_DEADLINE_MARGIN_SECS)
+            .max(1);
+        self.flush_deadline_secs
+            .unwrap_or(DEFAULT_FLUSH_DEADLINE_SECS.min(room))
+    }
+
+    fn validate(&self, shutdown_timeout_secs: u64) -> Result<(), String> {
+        if self.max_packs < 2 {
+            return Err(format!(
+                "gha max_packs = {} must be at least 2 (one pack for blobs, one for action results)",
+                self.max_packs
+            ));
+        }
+        if shutdown_timeout_secs <= FLUSH_DEADLINE_MARGIN_SECS {
+            return Err(format!(
+                "shutdown_flush_timeout_secs = {shutdown_timeout_secs} is too short for the gha backend: \
+                 it must exceed {FLUSH_DEADLINE_MARGIN_SECS} (time kept for the final action-result pack \
+                 and the manifest after uploads stop); raise it, the default is 120"
+            ));
+        }
+        let Some(d) = self.flush_deadline_secs else {
+            return Ok(());
+        };
+        let room = shutdown_timeout_secs.saturating_sub(FLUSH_DEADLINE_MARGIN_SECS);
+        if d == 0 || d > room {
+            return Err(format!(
+                "gha flush_deadline_secs = {d} must be between 1 and {room} \
+                 (shutdown_flush_timeout_secs {shutdown_timeout_secs} minus a \
+                 {FLUSH_DEADLINE_MARGIN_SECS}s margin), or the shutdown flush is cut off \
+                 mid-upload and orphans packs; raise shutdown_flush_timeout_secs or lower the deadline"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl BackendConfig {
+    fn validate(&self, shutdown_timeout_secs: u64) -> Result<(), String> {
+        match self {
+            BackendConfig::Gha(g) => g.validate(shutdown_timeout_secs),
+            BackendConfig::Layered(l) => {
+                l.primary.validate(shutdown_timeout_secs)?;
+                l.fallback.validate(shutdown_timeout_secs)
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 fn default_gha_prefix() -> String {
@@ -143,6 +206,9 @@ impl Config {
             .merge(Toml::file(path))
             .merge(Env::prefixed("BAZEL_CACHE_"))
             .extract()?;
+        config
+            .backend
+            .validate(config.shutdown_flush_timeout_secs)?;
         Ok(config)
     }
 }
@@ -250,6 +316,72 @@ type = "gha"
 "#;
         let config: Config = toml::from_str(toml).unwrap();
         assert!(matches!(config.backend, BackendConfig::Gha(_)));
+    }
+
+    #[test]
+    fn gha_flush_deadline_defaults_to_240_and_is_configurable() {
+        let gha = |c: &Config| match &c.backend {
+            BackendConfig::Gha(g) => g.flush_deadline(c.shutdown_flush_timeout_secs),
+            _ => panic!("not gha"),
+        };
+        // Default shutdown timeout is 120 s, so the 240 s default is lowered to fit it.
+        let d: Config = toml::from_str("[backend]\ntype = \"gha\"\n").unwrap();
+        assert_eq!(gha(&d), 120 - FLUSH_DEADLINE_MARGIN_SECS);
+        let d: Config =
+            toml::from_str("shutdown_flush_timeout_secs = 600\n[backend]\ntype = \"gha\"\n")
+                .unwrap();
+        assert_eq!(gha(&d), 240);
+        let c: Config =
+            toml::from_str("[backend]\ntype = \"gha\"\nflush_deadline_secs = 90\n").unwrap();
+        assert_eq!(gha(&c), 90);
+        c.backend.validate(c.shutdown_flush_timeout_secs).unwrap();
+    }
+
+    #[test]
+    fn a_flush_deadline_the_shutdown_timeout_cannot_honour_is_rejected() {
+        for (deadline, shutdown, ok) in [
+            (91, 120, false),
+            (90, 120, true),
+            (0, 120, false),
+            (240, 600, true),
+        ] {
+            let c: Config = toml::from_str(&format!(
+                "shutdown_flush_timeout_secs = {shutdown}\n[backend]\ntype = \"gha\"\nflush_deadline_secs = {deadline}\n"
+            ))
+            .unwrap();
+            assert_eq!(
+                c.backend.validate(shutdown).is_ok(),
+                ok,
+                "{deadline}/{shutdown}"
+            );
+        }
+        let layered: Config = toml::from_str(
+            "[backend]\ntype = \"layered\"\n[backend.primary]\ntype = \"gha\"\nflush_deadline_secs = 500\n[backend.fallback]\ntype = \"gha\"\n",
+        )
+        .unwrap();
+        assert!(
+            layered.backend.validate(120).is_err(),
+            "nested gha is checked"
+        );
+    }
+
+    #[test]
+    fn a_gha_backend_needs_a_usable_shutdown_timeout_and_two_packs() {
+        let parse = |extra: &str, gha: &str| -> Config {
+            toml::from_str(&format!("{extra}[backend]\ntype = \"gha\"\n{gha}")).unwrap()
+        };
+        for secs in [0, 1, 30] {
+            let c = parse(&format!("shutdown_flush_timeout_secs = {secs}\n"), "");
+            let e = c.backend.validate(secs).unwrap_err();
+            assert!(
+                e.contains("too short") && e.contains("must exceed 30"),
+                "{e}"
+            );
+        }
+        let c = parse("shutdown_flush_timeout_secs = 31\n", "");
+        assert!(c.backend.validate(31).is_ok());
+        let c = parse("", "max_packs = 1\n");
+        assert!(c.backend.validate(120).unwrap_err().contains("at least 2"));
     }
 
     #[test]

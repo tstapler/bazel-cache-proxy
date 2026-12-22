@@ -59,6 +59,22 @@ const MAX_DEFERRED_FLUSHES: u32 = 3;
 const MAX_KEY_SUFFIXES: u32 = 2;
 /// Extra manifest publications when a concurrent run's manifest hides ours.
 const MAX_REPUBLISH: u32 = 3;
+/// A flush stops uploading after this many packs in a row fail (the service is refusing us,
+/// e.g. quota or rate limits) and publishes what already made it.
+const MAX_CONSECUTIVE_PACK_FAILURES: u32 = 3;
+/// A blob whose own single-blob pack fails this many uploads is no longer offered for publishing,
+/// until `QUARANTINE_TTL` has passed.
+const MAX_BLOB_FAILURES: u32 = 3;
+const QUARANTINE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long a verdict on an action result's outputs is reused (outputs rarely change in seconds).
+const AC_VERDICT_TTL_MS: u64 = 5_000;
+const AC_VERDICT_MAX_ENTRIES: usize = 8192;
+/// The action-result pack is skipped when less than this is left before the hard cutoff.
+/// With a hard cutoff, CAS uploads stop this long before it (at most a quarter of what is left).
+const CUTOFF_RESERVE: std::time::Duration = std::time::Duration::from_secs(30);
+const AC_PACK_MIN_REMAINING: std::time::Duration = std::time::Duration::from_secs(5);
+/// Tree blobs above this are not read when deciding whether to serve an action result.
+const SERVE_TREE_READ_CAP: u64 = 1 << 20;
 
 #[derive(Debug, Clone)]
 pub struct PackConfig {
@@ -76,6 +92,9 @@ pub struct PackConfig {
     pub max_packs: usize,
     /// When false the cache is restored but never published (e.g. pull requests).
     pub upload: bool,
+    /// Longest one flush spends uploading packs; the rest stays pending for the next flush.
+    /// Zero means no limit.
+    pub flush_deadline: std::time::Duration,
     /// Unique per workflow run attempt; becomes part of every key written.
     pub run_id: String,
 }
@@ -93,9 +112,9 @@ impl PackConfig {
                 "prefix must be 1-128 characters of [A-Za-z0-9._-]".into(),
             ));
         }
-        if self.max_packs == 0 || self.max_pack_bytes < (1 << 20) {
+        if self.max_packs < 2 || self.max_pack_bytes < (1 << 20) {
             return Err(CacheError::Configuration(
-                "max_packs must be >= 1 and max_pack_bytes >= 1 MiB (packs are the unit of the \
+                "max_packs must be >= 2 (one pack for blobs, one for action results) and max_pack_bytes >= 1 MiB (packs are the unit of the \
                  200 uploads/minute budget)"
                     .into(),
             ));
@@ -163,6 +182,34 @@ struct State {
     persisted: HashSet<String>,
     /// How many flushes in a row each action result has been held back.
     deferred_age: HashMap<(EntryKind, String), u32>,
+    /// Consecutive failed uploads of a blob that had a pack to itself.
+    blob_failures: HashMap<(EntryKind, String), u32>,
+    quarantine_ttl: std::time::Duration,
+    /// Blobs that failed `MAX_BLOB_FAILURES` solo uploads: served locally, never published.
+    quarantined: HashMap<(EntryKind, String), std::time::Instant>,
+}
+
+impl State {
+    /// Blobs currently kept out of publishing. Expired entries go back to the pending set. A
+    /// blob already in the chain is never hidden from a rewrite, or the rewrite would drop it.
+    fn quarantine_set(&mut self) -> HashSet<(EntryKind, String)> {
+        let ttl = self.quarantine_ttl;
+        let expired: Vec<_> = self
+            .quarantined
+            .iter()
+            .filter(|(_, t)| t.elapsed() >= ttl)
+            .map(|(b, _)| b.clone())
+            .collect();
+        for b in expired {
+            self.quarantined.remove(&b);
+            self.new_blobs.insert(b);
+        }
+        self.quarantined
+            .keys()
+            .filter(|b| !self.persisted.contains(&b.1))
+            .cloned()
+            .collect()
+    }
 }
 
 struct Restored {
@@ -185,6 +232,17 @@ pub struct PackBackend {
     state: Mutex<State>,
     /// Serialises flushes without holding `state` (which `put` needs) across network I/O.
     flush_lock: Mutex<()>,
+    /// Recent verdicts on action results: hash -> (file mtime, when decided, dangling, counted).
+    ac_verdicts: std::sync::Mutex<HashMap<String, AcVerdictEntry>>,
+    ac_verdict_ttl_ms: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+struct AcVerdictEntry {
+    mtime: std::time::SystemTime,
+    decided: std::time::Instant,
+    dangling: bool,
+    counted: bool,
 }
 
 impl PackBackend {
@@ -207,7 +265,10 @@ impl PackBackend {
             );
         }
         let started = std::time::Instant::now();
-        let mut state = State::default();
+        let mut state = State {
+            quarantine_ttl: QUARANTINE_TTL,
+            ..State::default()
+        };
         match Self::restore(&cfg, transport.clone()).await {
             Ok(Some(r)) => {
                 info!(
@@ -250,6 +311,13 @@ impl PackBackend {
             cfg,
             state: Mutex::new(state),
             flush_lock: Mutex::new(()),
+            ac_verdicts: Default::default(),
+            // Tests assert on fresh verdicts; the cache has its own test.
+            ac_verdict_ttl_ms: std::sync::atomic::AtomicU64::new(if cfg!(test) {
+                0
+            } else {
+                AC_VERDICT_TTL_MS
+            }),
         })
     }
 
@@ -785,6 +853,9 @@ struct Judge<'a> {
     persisted: &'a HashSet<String>,
     /// Verdicts per Tree hash, so many action results sharing one Tree read and decode it once.
     tree_cache: std::cell::RefCell<HashMap<String, CasState>>,
+    /// A blob counts as present only if `persisted` lists it (used to vet action results just
+    /// before they are published, when the blobs they name must already be in the chain).
+    strict: bool,
 }
 
 impl Judge<'_> {
@@ -797,6 +868,9 @@ impl Judge<'_> {
         }
         if !is_hash(&d.hash) {
             return CasState::Unservable; // also keeps a crafted name from escaping the CAS dir
+        }
+        if self.strict && !self.persisted.contains(&d.hash) {
+            return CasState::Missing;
         }
         match std::fs::metadata(self.root.join(EntryKind::CAS.path_segment()).join(&d.hash)) {
             Ok(m) if m.len() <= self.max_blob => CasState::Present,
@@ -827,6 +901,21 @@ impl Judge<'_> {
             CasState::Missing => AcVerdict::Defer,
             CasState::Unservable => AcVerdict::Drop,
         }
+    }
+
+    /// Whether a decodable action result names a blob that is not in the local store. Anything
+    /// that cannot be checked (undecodable, tree too large to read) counts as not missing.
+    fn has_missing_output(&self, bytes: &[u8]) -> bool {
+        let Ok(r) = ActionResult::decode(bytes) else {
+            return false;
+        };
+        let missing = |s: CasState| s == CasState::Missing;
+        r.output_files.iter().any(|f| missing(self.cas(&f.digest)))
+            || missing(self.cas(&r.stdout_digest))
+            || missing(self.cas(&r.stderr_digest))
+            || r.output_directories
+                .iter()
+                .any(|d| missing(self.tree(&d.tree_digest)))
     }
 
     /// The state of an output directory: its `Tree` blob and every file inside it.
@@ -871,6 +960,124 @@ impl Judge<'_> {
 
 type Blobs = Vec<(EntryKind, String)>;
 
+/// Chunks to upload: CAS packs (newest first), then the packs of action results, which are
+/// uploaded last and only once the blobs they name are known to be in the chain.
+#[derive(Default)]
+struct Plan {
+    cas: Vec<Blobs>,
+    ac: Vec<Blobs>,
+}
+
+impl Plan {
+    fn len(&self) -> usize {
+        self.cas.len() + self.ac.len()
+    }
+}
+
+/// Splits `blobs` (already triaged) into a [`Plan`].
+fn plan_chunks(root: &Path, mut blobs: Blobs, max_pack: u64, max_blob: u64) -> Plan {
+    newest_first(root, &mut blobs);
+    let (ac, cas): (Blobs, Blobs) = blobs.into_iter().partition(|b| b.0 == EntryKind::AC);
+    Plan {
+        cas: chunk_by_size(root, cas, max_pack, max_blob),
+        ac: chunk_by_size(root, ac, max_pack, max_blob),
+    }
+}
+
+/// What `upload_chunks` achieved.
+#[derive(Default)]
+struct Uploaded {
+    uploaded: Vec<PackRef>,
+    persisted: HashSet<String>,
+    /// Blobs of packs that failed or were never attempted (deadline, failure streak).
+    failed: Blobs,
+    /// Blobs deliberately left out (over `max_packs`, or action results naming blobs that are
+    /// not in the chain). The next flush offers them again.
+    left: Blobs,
+    /// Action results whose blobs are not in the chain (yet); aged like deferred ones.
+    held: Blobs,
+    /// Consecutive failed packs at the end of the upload.
+    streak: u32,
+}
+
+impl Uploaded {
+    fn absorb(&mut self, o: Uploaded) {
+        self.uploaded.extend(o.uploaded);
+        self.persisted.extend(o.persisted);
+        self.failed.extend(o.failed);
+        self.left.extend(o.left);
+        self.held.extend(o.held);
+        self.streak = o.streak;
+    }
+}
+
+/// Deadlines of one flush.
+#[derive(Clone, Copy, Default)]
+struct Limits {
+    /// Stop starting CAS packs after this.
+    deadline: Option<tokio::time::Instant>,
+    /// The caller's absolute cut-off: nothing may be started that cannot end before it.
+    cutoff: Option<tokio::time::Instant>,
+    /// How close to `cutoff` a pack of action results may still be started.
+    margin: std::time::Duration,
+}
+
+impl Limits {
+    fn past_cutoff(&self, margin: std::time::Duration) -> bool {
+        self.cutoff
+            .is_some_and(|c| tokio::time::Instant::now() + margin >= c)
+    }
+}
+
+fn blob_len(root: &Path, b: &(EntryKind, String)) -> u64 {
+    std::fs::metadata(root.join(b.0.path_segment()).join(&b.1)).map_or(0, |m| m.len())
+}
+
+/// Splits action results into those whose blobs are all in `in_chain` and those held back.
+fn vet_acs(root: &Path, acs: Blobs, in_chain: &HashSet<String>, max_blob: u64) -> (Blobs, Blobs) {
+    let judge = Judge {
+        root,
+        max_blob,
+        tree_cap: TREE_READ_CAP,
+        persisted: in_chain,
+        tree_cache: Default::default(),
+        strict: true,
+    };
+    triage_ac(&judge, acs)
+}
+
+/// Whether an upload error says something about the blob itself (rejected as malformed or too
+/// large) rather than about our credentials, quota or the service: 401, 403 and 429 clear up
+/// without the blob changing, and network or server errors never name the blob.
+fn permanent_for_blob(e: &CacheError) -> bool {
+    match e {
+        CacheError::Internal(m) => ["HTTP 400", "HTTP 413", "HTTP 422"]
+            .iter()
+            .any(|c| m.contains(c)),
+        _ => false,
+    }
+}
+
+/// Orders blobs so that what is published first is what a build needs most: CAS blobs before
+/// action results (so a cut-off flush does not publish results whose outputs are missing),
+/// newest first within each. A blob that cannot be read sorts last.
+fn newest_first(root: &Path, blobs: &mut Blobs) {
+    let mtime = |b: &(EntryKind, String)| {
+        std::fs::metadata(root.join(b.0.path_segment()).join(&b.1))
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH)
+    };
+    let mut keyed: Vec<_> = blobs.drain(..).map(|b| (mtime(&b), b)).collect();
+    keyed.sort_by(|a, b| {
+        let rank = |k: EntryKind| (k == EntryKind::AC) as u8;
+        rank(a.1 .0)
+            .cmp(&rank(b.1 .0))
+            .then(b.0.cmp(&a.0))
+            .then(a.1 .1.cmp(&b.1 .1))
+    });
+    blobs.extend(keyed.into_iter().map(|(_, b)| b));
+}
+
 /// Splits candidate blobs into those to persist now and action results to retry later.
 /// Persisting an action result whose outputs are not persisted with it makes a later run hit
 /// the action cache, fail the output download and re-run the action, so those are held back
@@ -905,6 +1112,88 @@ fn triage_ac(judge: &Judge, blobs: Blobs) -> (Blobs, Blobs) {
     (kept, deferred)
 }
 
+impl PackBackend {
+    /// An action result whose outputs are not all in the local store would be an action-cache
+    /// hit followed by a CAS miss, which Bazel counts against the cache. Such an entry is
+    /// reported as a miss (and left in place: a plain read must not destroy data, and the
+    /// output may still arrive). Only local files are consulted, so the work is bounded, and
+    /// the check deliberately does not promote the outputs in the LRU. The verdict is reused
+    /// for `AC_VERDICT_TTL_MS` while the entry's mtime is unchanged. When the file had to be
+    /// read, its bytes come back so the caller need not read it again.
+    async fn check_ac(&self, hash: &str) -> Result<AcCheck, CacheError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !is_hash(hash) {
+            return Ok(AcCheck::Servable(None));
+        }
+        let path = self.cfg.root.join(EntryKind::AC.path_segment()).join(hash);
+        let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
+            return Ok(AcCheck::Servable(None)); // absent: the local store answers
+        };
+        let ttl = std::time::Duration::from_millis(self.ac_verdict_ttl_ms.load(Relaxed));
+        let prior = self.ac_verdicts.lock().unwrap().get(hash).copied();
+        if let Some(v) = prior.filter(|v| v.mtime == mtime && v.decided.elapsed() < ttl) {
+            return Ok(if v.dangling {
+                AcCheck::Dangling
+            } else {
+                AcCheck::Servable(None)
+            });
+        }
+        let root = self.cfg.root.clone();
+        let (bytes, dangling) = tokio::task::spawn_blocking(move || {
+            let Ok(bytes) = std::fs::read(&path) else {
+                return (None, false);
+            };
+            if bytes.len() as u64 > TREE_READ_CAP {
+                return (Some(bytes), false);
+            }
+            let none = HashSet::new();
+            let dangling = Judge {
+                root: &root,
+                max_blob: u64::MAX,
+                tree_cap: SERVE_TREE_READ_CAP,
+                persisted: &none,
+                tree_cache: Default::default(),
+                strict: false,
+            }
+            .has_missing_output(&bytes);
+            (Some(bytes), dangling)
+        })
+        .await
+        .map_err(|e| CacheError::Internal(e.to_string()))?;
+        // Counted once per entry version, not once per TTL window or per request.
+        let counted = prior.is_some_and(|v| v.mtime == mtime && v.counted) || dangling;
+        if dangling && !prior.is_some_and(|v| v.mtime == mtime && v.counted) {
+            bazel_cache_proxy_core::stats::global().record_dangling_ac_dropped();
+        }
+        {
+            let mut cache = self.ac_verdicts.lock().unwrap();
+            if cache.len() >= AC_VERDICT_MAX_ENTRIES {
+                cache.clear();
+            }
+            cache.insert(
+                hash.to_string(),
+                AcVerdictEntry {
+                    mtime,
+                    decided: std::time::Instant::now(),
+                    dangling,
+                    counted,
+                },
+            );
+        }
+        Ok(if dangling {
+            AcCheck::Dangling
+        } else {
+            AcCheck::Servable(bytes)
+        })
+    }
+}
+
+enum AcCheck {
+    Dangling,
+    /// Servable; carries the entry's bytes if the check read them.
+    Servable(Option<Vec<u8>>),
+}
+
 #[async_trait]
 impl StorageBackend for PackBackend {
     async fn contains(
@@ -913,6 +1202,9 @@ impl StorageBackend for PackBackend {
         hash: &str,
         size: i64,
     ) -> Result<Option<i64>, CacheError> {
+        if kind == EntryKind::AC && matches!(self.check_ac(hash).await?, AcCheck::Dangling) {
+            return Ok(None);
+        }
         self.local.contains(kind, hash, size).await
     }
 
@@ -922,6 +1214,18 @@ impl StorageBackend for PackBackend {
         hash: &str,
         size: i64,
     ) -> Result<Option<Box<dyn AsyncRead + Send + Unpin>>, CacheError> {
+        if kind == EntryKind::AC {
+            match self.check_ac(hash).await? {
+                AcCheck::Dangling => return Ok(None),
+                AcCheck::Servable(Some(bytes)) => {
+                    // The bytes are already in hand; this only promotes the entry in the LRU.
+                    if self.local.contains(kind, hash, size).await?.is_some() {
+                        return Ok(Some(Box::new(std::io::Cursor::new(bytes))));
+                    }
+                }
+                AcCheck::Servable(None) => {}
+            }
+        }
         self.local.get(kind, hash, size).await
     }
 
@@ -951,6 +1255,15 @@ impl StorageBackend for PackBackend {
     }
 
     async fn flush(&self) -> Result<FlushReport, CacheError> {
+        self.flush_by(None).await
+    }
+
+    async fn flush_by(
+        &self,
+        cutoff: Option<tokio::time::Instant>,
+    ) -> Result<FlushReport, CacheError> {
+        // Taken before the lock so time spent waiting for another flush counts.
+        let started = tokio::time::Instant::now();
         let skipped = |why: &str| {
             Ok(FlushReport {
                 skipped_reason: Some(why.into()),
@@ -969,7 +1282,8 @@ impl StorageBackend for PackBackend {
                 warn!("not publishing: an earlier restore error means a new manifest could hide existing packs");
                 return skipped("restore failed earlier; publishing would hide existing packs");
             }
-            if st.new_blobs.is_empty() && !st.degraded && !st.force_compact {
+            let q = st.quarantine_set(); // also returns expired entries to the pending set
+            if st.new_blobs.iter().all(|b| q.contains(b)) && !st.degraded && !st.force_compact {
                 return skipped("no new blobs");
             }
             st.flush_seq += 1;
@@ -980,8 +1294,12 @@ impl StorageBackend for PackBackend {
                 dropped: st.dropped.clone(),
                 seq: st.flush_seq,
                 persisted: st.persisted.clone(),
+                started,
+                cutoff,
             };
-            (std::mem::take(&mut st.new_blobs), input)
+            let mut taken = std::mem::take(&mut st.new_blobs);
+            taken.retain(|b| !q.contains(b));
+            (taken, input)
         };
         match self.publish(&taken, input).await {
             Ok(p) => {
@@ -1000,12 +1318,20 @@ impl StorageBackend for PackBackend {
                     }
                 }
                 st.deferred_age = ages;
+                let q = st.quarantine_set();
+                st.new_blobs
+                    .extend(p.requeue.into_iter().filter(|b| !q.contains(b)));
                 st.degraded = false;
                 st.force_compact = p.rewrite_next;
-                Ok(p.report)
+                let mut report = p.report;
+                report.blobs_quarantined = st.quarantined.len() as u64;
+                Ok(report)
             }
             Err(e) => {
-                self.state.lock().await.new_blobs.extend(taken);
+                let mut st = self.state.lock().await;
+                let q = st.quarantine_set();
+                let keep: Vec<_> = taken.into_iter().filter(|b| !q.contains(b)).collect();
+                st.new_blobs.extend(keep);
                 Err(e)
             }
         }
@@ -1019,6 +1345,8 @@ struct PublishInput {
     dropped: HashSet<String>,
     seq: u64,
     persisted: HashSet<String>,
+    started: tokio::time::Instant,
+    cutoff: Option<tokio::time::Instant>,
 }
 
 struct Published {
@@ -1031,6 +1359,8 @@ struct Published {
     deferred: HashSet<(EntryKind, String)>,
     /// A pack vanished or a peer kept hiding our manifest: rewrite everything next time.
     rewrite_next: bool,
+    /// Blobs of packs that failed to upload; they go back to the pending set.
+    requeue: Blobs,
     persisted: HashSet<String>,
 }
 
@@ -1047,8 +1377,9 @@ enum Visibility {
 struct Budget(tokio::time::Instant);
 
 impl Budget {
-    fn new() -> Self {
-        Self(tokio::time::Instant::now() + VISIBILITY_BUDGET)
+    fn new(cutoff: Option<tokio::time::Instant>) -> Self {
+        let end = tokio::time::Instant::now() + VISIBILITY_BUDGET;
+        Self(cutoff.map_or(end, |c| end.min(c)))
     }
     fn remaining(&self) -> std::time::Duration {
         self.0
@@ -1197,8 +1528,9 @@ impl PackBackend {
         &self,
         foreign: &[PackRef],
         keep_local_ac: &HashSet<String>,
-    ) -> Result<(HashSet<String>, Vec<Blobs>, Blobs), CacheError> {
+    ) -> Result<(HashSet<String>, Plan, Blobs), CacheError> {
         let absorbed = self.absorb(foreign, keep_local_ac).await;
+        let quarantined = self.state.lock().await.quarantine_set();
         let (root, max_pack, max_blob) = (
             self.cfg.root.clone(),
             self.cfg.max_pack_bytes,
@@ -1213,9 +1545,14 @@ impl PackBackend {
                 tree_cap: TREE_READ_CAP,
                 persisted: &none,
                 tree_cache: Default::default(),
+                strict: false,
             };
-            let (all, deferred) = triage_ac(&judge, Self::list_local(&root));
-            (chunk_by_size(&root, all, max_pack, max_blob), deferred)
+            let local: Blobs = Self::list_local(&root)
+                .into_iter()
+                .filter(|b| !quarantined.contains(b))
+                .collect();
+            let (all, deferred) = triage_ac(&judge, local);
+            (plan_chunks(&root, all, max_pack, max_blob), deferred)
         })
         .await
         .map_err(|e| CacheError::Internal(e.to_string()))?;
@@ -1247,60 +1584,299 @@ impl PackBackend {
         )))
     }
 
-    /// Builds, uploads and verifies one pack per chunk. `tag` keeps the keys of a repeated
-    /// upload within one flush apart from the first.
+    /// Builds, uploads and verifies one pack per chunk, in order. `tag` keeps the keys of a
+    /// repeated upload within one flush apart from the first. A pack that fails does not abort
+    /// the flush: its blobs come back in `failed` and the report says so. After
+    /// `MAX_CONSECUTIVE_PACK_FAILURES` failures in a row, or past `deadline`, the remaining
+    /// chunks are left unattempted.
+    /// `limited` false skips the deadline and failure-streak checks (used for the small pack of
+    /// action results, which must go out last even when the CAS packs used up the budget).
+    #[allow(clippy::too_many_arguments)]
     async fn upload_chunks(
         &self,
         chunks: Vec<Blobs>,
+        first: usize,
+        streak0: u32,
         seq: u64,
         tag: &str,
         budget: &Budget,
+        deadline: Option<tokio::time::Instant>,
+        limited: bool,
         report: &mut FlushReport,
-    ) -> Result<(Vec<PackRef>, HashSet<String>), CacheError> {
-        let (mut uploaded, mut persisted) = (Vec::new(), HashSet::new());
+    ) -> Uploaded {
+        let mut out = Uploaded::default();
+        let mut streak = streak0;
+        let mut halt: Option<String> = None;
         for (i, chunk) in chunks.into_iter().enumerate() {
+            if limited
+                && halt.is_none()
+                && deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
+            {
+                halt =
+                    Some("flush deadline reached; remaining packs left for the next flush".into());
+            }
+            if limited && halt.is_none() && streak >= MAX_CONSECUTIVE_PACK_FAILURES {
+                halt = Some(format!(
+                    "{streak} packs failed in a row; remaining packs left for the next flush"
+                ));
+            }
+            if let Some(why) = &halt {
+                if !report.warnings.contains(why) {
+                    report.warnings.push(why.clone());
+                }
+                out.failed.extend(chunk);
+                continue;
+            }
             let key = format!(
-                "{}-pack-{}-f{seq}{tag}-{i}",
-                self.cfg.prefix, self.cfg.run_id
+                "{}-pack-{}-f{seq}{tag}-{}",
+                self.cfg.prefix,
+                self.cfg.run_id,
+                first + i
             );
-            let tmp = TempFile::new(&self.cfg.root).map_err(|e| CacheError::Io(e.to_string()))?;
-            let (r, listed, out) = (
-                self.cfg.root.clone(),
-                chunk.clone(),
-                tmp.path().to_path_buf(),
-            );
-            let (len, blobs) = tokio::task::spawn_blocking(move || build_pack(&r, &listed, &out))
-                .await
-                .map_err(|e| CacheError::Internal(e.to_string()))?
-                .map_err(|e| CacheError::Io(e.to_string()))?;
-            if blobs == 0 {
-                continue; // every blob was evicted locally since it was written
+            match self.upload_chunk(&key, &chunk, budget).await {
+                Ok(None) => {} // every blob was evicted locally since it was written
+                Ok(Some((pack, blobs))) => {
+                    streak = 0;
+                    if chunk.len() == 1 {
+                        self.state.lock().await.blob_failures.remove(&chunk[0]);
+                    }
+                    report.packs_uploaded += 1;
+                    report.blobs_uploaded += blobs;
+                    report.bytes_uploaded += pack.bytes;
+                    if blobs == chunk.len() as u64 {
+                        out.persisted.extend(
+                            chunk
+                                .into_iter()
+                                .filter(|(k, _)| *k == EntryKind::CAS)
+                                .map(|(_, h)| h),
+                        );
+                    }
+                    out.uploaded.push(pack);
+                }
+                Err(e) => {
+                    streak += 1;
+                    warn!(%key, "pack upload failed, skipping it: {e}");
+                    report.packs_failed += 1;
+                    if let [blob] = chunk.as_slice() {
+                        self.note_solo_failure(blob, &e).await;
+                    }
+                    report.warnings.push(format!(
+                        "pack {key} ({} blobs) not published: {e}",
+                        chunk.len()
+                    ));
+                    out.failed.extend(chunk);
+                }
             }
-            let key = self.save_unique(&key, Payload::File(tmp.path())).await?;
-            // The manifest must never name a pack the service does not serve back.
-            if self.wait_visible(&key, budget).await == Visibility::No {
-                return Err(CacheError::BackendUnavailable(format!(
-                    "pack {key} was saved but is not visible; not publishing a manifest for it"
-                )));
+        }
+        out.streak = streak;
+        out
+    }
+
+    /// A blob with a pack of its own failed to upload. A bad blob must not fail its pack on
+    /// every flush forever, so after `MAX_BLOB_FAILURES` it is quarantined. (A pack of several
+    /// blobs gives no way to tell which one is bad, so only solo packs count.)
+    async fn note_solo_failure(&self, blob: &(EntryKind, String), err: &CacheError) {
+        // Only a refusal that will not change counts; a network or disk error says nothing
+        // about this blob.
+        if !permanent_for_blob(err) {
+            return;
+        }
+        let mut st = self.state.lock().await;
+        if st.persisted.contains(&blob.1) {
+            return; // already in the chain: a rewrite re-uploading it is not a new blob
+        }
+        let n = st.blob_failures.entry(blob.clone()).or_insert(0);
+        *n += 1;
+        if *n >= MAX_BLOB_FAILURES {
+            warn!(blob = %blob.1, failures = *n, "quarantined: its own pack failed to upload repeatedly; it stays local and is not published");
+            st.blob_failures.remove(blob);
+            st.quarantined
+                .insert(blob.clone(), std::time::Instant::now());
+            bazel_cache_proxy_core::stats::global().record_blob_quarantined();
+        }
+    }
+
+    /// Uploads a [`Plan`]: CAS packs first (within `cap` packs minus the slots reserved for
+    /// action results), then the action results whose blobs are all in `known` or were just
+    /// uploaded. Results that fit go into the last CAS pack (no extra pack per flush); the
+    /// rest get a pack of their own, which ignores the deadline and failure streak (it is
+    /// small, and without it a cut-off flush would publish blobs no build can find) but not
+    /// the hard cutoff.
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_plan(
+        &self,
+        plan: Plan,
+        cap: usize,
+        known: &HashSet<String>,
+        seq: u64,
+        tag: &str,
+        budget: &Budget,
+        lim: Limits,
+        report: &mut FlushReport,
+    ) -> Uploaded {
+        let (max_pack, max_blob) = (self.cfg.max_pack_bytes, self.cfg.blob_limit());
+        let Plan { mut cas, ac } = plan;
+        let ac_slots = if ac.is_empty() {
+            0
+        } else {
+            ac.len().min(cap.saturating_sub(1).max(1))
+        };
+        let mut out = Uploaded::default();
+        let cas_cap = cap.saturating_sub(ac_slots);
+        if cas.len() > cas_cap {
+            let cut = cas.split_off(cas_cap);
+            let n: usize = cut.iter().map(Vec::len).sum();
+            report.warnings.push(format!(
+                "{} packs ({n} blobs, the oldest) do not fit in max_packs={}; not published",
+                cut.len(),
+                self.cfg.max_packs
+            ));
+            out.left.extend(cut.into_iter().flatten());
+        }
+        let tail = cas.pop();
+        let head_len = cas.len();
+        let head = self
+            .upload_chunks(cas, 0, 0, seq, tag, budget, lim.deadline, true, report)
+            .await;
+        out.absorb(head);
+        let mut in_chain = known.clone();
+        in_chain.extend(out.persisted.iter().cloned());
+        let mut pool: Blobs = ac.into_iter().flatten().collect();
+
+        if let Some(tail) = tail {
+            let tail_cas: HashSet<String> = tail
+                .iter()
+                .filter(|b| b.0 == EntryKind::CAS)
+                .map(|b| b.1.clone())
+                .collect();
+            let mut with_tail = in_chain.clone();
+            with_tail.extend(tail_cas);
+            let (root, taken) = (self.cfg.root.clone(), std::mem::take(&mut pool));
+            let room = max_pack.saturating_sub(tail.iter().map(|b| blob_len(&root, b)).sum());
+            let (fit, rest, held) = tokio::task::spawn_blocking(move || {
+                let (kept, held) = vet_acs(&root, taken, &with_tail, max_blob);
+                let (mut fit, mut rest, mut used) = (Vec::new(), Vec::new(), 0u64);
+                for b in kept {
+                    let n = blob_len(&root, &b);
+                    if used + n <= room {
+                        used += n;
+                        fit.push(b);
+                    } else {
+                        rest.push(b);
+                    }
+                }
+                (fit, rest, held)
+            })
+            .await
+            .unwrap_or_default();
+            out.held.extend(held);
+            let mut merged = tail.clone();
+            merged.extend(fit.iter().cloned());
+            let t = self
+                .upload_chunks(
+                    vec![merged],
+                    head_len,
+                    out.streak,
+                    seq,
+                    tag,
+                    budget,
+                    lim.deadline,
+                    true,
+                    report,
+                )
+                .await;
+            let tail_ok = t.failed.is_empty();
+            out.absorb(t);
+            if tail_ok {
+                in_chain.extend(out.persisted.iter().cloned());
+                pool = rest;
+            } else {
+                // The merged pack did not go out: its action results are candidates again, and
+                // only the blobs stay requeued.
+                let fitted: HashSet<_> = fit.iter().cloned().collect();
+                out.failed.retain(|b| !fitted.contains(b));
+                pool = fit;
+                pool.extend(rest);
             }
-            report.packs_uploaded += 1;
-            report.blobs_uploaded += blobs;
-            report.bytes_uploaded += len;
-            if blobs == chunk.len() as u64 {
-                persisted.extend(
-                    chunk
-                        .into_iter()
-                        .filter(|(k, _)| *k == EntryKind::CAS)
-                        .map(|(_, h)| h),
-                );
+        }
+
+        if !pool.is_empty() {
+            let (root, taken, chain) = (self.cfg.root.clone(), pool, in_chain);
+            let (servable, held) = tokio::task::spawn_blocking(move || {
+                let (kept, held) = vet_acs(&root, taken, &chain, max_blob);
+                (chunk_by_size(&root, kept, max_pack, max_blob), held)
+            })
+            .await
+            .unwrap_or_default();
+            out.held.extend(held);
+            let mut servable = servable;
+            if servable.len() > ac_slots {
+                out.left
+                    .extend(servable.split_off(ac_slots).into_iter().flatten());
             }
-            uploaded.push(PackRef {
+            if lim.past_cutoff(lim.margin) {
+                out.left.extend(servable.into_iter().flatten());
+                servable = Vec::new();
+            }
+            let acs = self
+                .upload_chunks(
+                    servable,
+                    0,
+                    0,
+                    seq,
+                    &format!("{tag}a"),
+                    budget,
+                    lim.deadline,
+                    false,
+                    report,
+                )
+                .await;
+            out.absorb(acs);
+        }
+        if !out.left.is_empty() || !out.held.is_empty() {
+            report.warnings.push(format!(
+                "{} blobs left unpublished (over max_packs, or action results whose outputs are not in the cache); the next flush retries them",
+                out.left.len() + out.held.len()
+            ));
+        }
+        out
+    }
+
+    /// Builds and uploads one pack. `None` when none of its blobs is still on disk.
+    async fn upload_chunk(
+        &self,
+        key: &str,
+        chunk: &Blobs,
+        budget: &Budget,
+    ) -> Result<Option<(PackRef, u64)>, CacheError> {
+        let tmp = TempFile::new(&self.cfg.root).map_err(|e| CacheError::Io(e.to_string()))?;
+        let (r, listed, out) = (
+            self.cfg.root.clone(),
+            chunk.clone(),
+            tmp.path().to_path_buf(),
+        );
+        let (len, blobs) = tokio::task::spawn_blocking(move || build_pack(&r, &listed, &out))
+            .await
+            .map_err(|e| CacheError::Internal(e.to_string()))?
+            .map_err(|e| CacheError::Io(e.to_string()))?;
+        if blobs == 0 {
+            return Ok(None);
+        }
+        let key = self.save_unique(key, Payload::File(tmp.path())).await?;
+        // The manifest must never name a pack the service does not serve back.
+        if self.wait_visible(&key, budget).await == Visibility::No {
+            return Err(CacheError::BackendUnavailable(format!(
+                "pack {key} was saved but is not visible; not publishing a manifest for it"
+            )));
+        }
+        Ok(Some((
+            PackRef {
                 key,
                 bytes: len,
                 blobs,
-            });
-        }
-        Ok((uploaded, persisted))
+            },
+            blobs,
+        )))
     }
 
     /// Publishes `taken` plus everything else this process holds.
@@ -1321,17 +1897,39 @@ impl PackBackend {
             mut dropped,
             seq,
             mut persisted,
+            started,
+            cutoff,
         } = input;
         let (max_pack, max_blob, max_packs) = (
             self.cfg.max_pack_bytes,
             self.cfg.blob_limit(),
             self.cfg.max_packs,
         );
-        let budget = Budget::new();
+        let budget = Budget::new(cutoff);
+        let mut deadline =
+            (!self.cfg.flush_deadline.is_zero()).then(|| started + self.cfg.flush_deadline);
+        if let Some(c) = cutoff {
+            // Keep room before the hard cutoff for the action-result pack and the manifest.
+            let left = c.saturating_duration_since(tokio::time::Instant::now());
+            let stop = c - CUTOFF_RESERVE.min(left / 4);
+            deadline = Some(deadline.map_or(stop, |d| d.min(stop)));
+        }
+        let margin = cutoff.map_or(AC_PACK_MIN_REMAINING, |c| {
+            AC_PACK_MIN_REMAINING.min(c.saturating_duration_since(tokio::time::Instant::now()) / 8)
+        });
+        let lim = Limits {
+            deadline,
+            cutoff,
+            margin,
+        };
+        let mut requeue: Blobs = Vec::new();
+        let mut partial_rewrite = false;
+        let mut unchanged = false;
 
         // A restored pack can be evicted while the build runs. The blobs it held are still on
         // local disk, so rewrite them instead of publishing a chain with a hole.
         let (packs, gone) = self.split_visible(packs, &budget).await;
+        let had_gone = !gone.is_empty();
         let mut force = force_compact;
         if !gone.is_empty() {
             warn!(
@@ -1348,19 +1946,24 @@ impl PackBackend {
         let mut base = packs;
         base.extend(foreign.iter().cloned());
 
-        let mut new: Vec<_> = taken.iter().cloned().collect();
-        new.sort_by(|a, b| a.1.cmp(&b.1));
+        let quarantined = self.state.lock().await.quarantine_set();
+        let new: Vec<_> = taken
+            .iter()
+            .filter(|b| !quarantined.contains(*b))
+            .cloned()
+            .collect();
         let (plan_root, plan_persisted) = (self.cfg.root.clone(), persisted.clone());
-        let (new_chunks, mut deferred) = tokio::task::spawn_blocking(move || {
+        let (new_plan, mut deferred) = tokio::task::spawn_blocking(move || {
             let judge = Judge {
                 root: &plan_root,
                 max_blob,
                 tree_cap: TREE_READ_CAP,
                 persisted: &plan_persisted,
                 tree_cache: Default::default(),
+                strict: false,
             };
             let (new, deferred) = triage_ac(&judge, new);
-            (chunk_by_size(&plan_root, new, max_pack, max_blob), deferred)
+            (plan_chunks(&plan_root, new, max_pack, max_blob), deferred)
         })
         .await
         .map_err(|e| CacheError::Internal(e.to_string()))?;
@@ -1368,7 +1971,7 @@ impl PackBackend {
         // A rewrite supersedes every pack it covers, so foreign packs must be unpacked locally
         // first (else the chain keeps them and grows past max_packs, and our stale AC values
         // would be written after their newer ones).
-        let mut compact = force || base.len() + new_chunks.len() > max_packs;
+        let mut compact = force || base.len() + new_plan.len() > max_packs;
         let keep_ac: HashSet<String> = taken
             .iter()
             .filter(|(k, _)| *k == EntryKind::AC)
@@ -1380,34 +1983,103 @@ impl PackBackend {
         };
         let mut uploaded: Vec<PackRef>;
         if compact {
-            let (absorbed, chunks, d) = self.rewrite_plan(&foreign, &keep_ac).await?;
+            let (absorbed, plan, d) = self.rewrite_plan(&foreign, &keep_ac).await?;
             deferred.extend(d);
-            dropped.extend(
-                base.iter()
-                    .map(|p| p.key.clone())
-                    .filter(|k| !foreign.iter().any(|f| f.key == *k) || absorbed.contains(k)),
-            );
-            base.retain(|p| !dropped.contains(&p.key));
-            let (up, per) = self
-                .upload_chunks(chunks, seq, "", &budget, &mut report)
-                .await?;
-            (uploaded, persisted) = (up, per);
+            // The chain may not list more than max_packs; packs are newest-first, so the
+            // oldest blobs are the ones left out.
+            let none = HashSet::new();
+            let up = self
+                .upload_plan(plan, max_packs, &none, seq, "", &budget, lim, &mut report)
+                .await;
+            requeue.extend(up.left.iter().cloned());
+            deferred.extend(up.held.iter().cloned());
+            if up.uploaded.is_empty() && up.failed.is_empty() {
+                // Nothing came out of the rewrite (e.g. every action result was held and no
+                // blob fit): replacing the chain with it would wipe the published cache.
+                compact = false;
+                report.compacted = false;
+                // With nothing lost or changed there is nothing to republish, and no reason
+                // to ask for another rewrite: it would find the same nothing.
+                unchanged = !degraded && !had_gone;
+                partial_rewrite = !unchanged;
+                report
+                    .warnings
+                    .push("the rewrite produced no packs; kept the existing chain".into());
+                uploaded = Vec::new();
+            } else if up.failed.is_empty() {
+                dropped.extend(
+                    base.iter()
+                        .map(|p| p.key.clone())
+                        .filter(|k| !foreign.iter().any(|f| f.key == *k) || absorbed.contains(k)),
+                );
+                base.retain(|p| !dropped.contains(&p.key));
+                (uploaded, persisted) = (up.uploaded, up.persisted);
+            } else if up.uploaded.is_empty() {
+                return Err(CacheError::BackendUnavailable(format!(
+                    "no pack could be published: {}",
+                    report.warnings.join("; ")
+                )));
+            } else {
+                // Some packs of the rewrite are missing, so the packs it would replace must
+                // stay in the chain; the oldest of them give way if the chain would overflow.
+                compact = false;
+                report.compacted = false;
+                partial_rewrite = true;
+                uploaded = up.uploaded;
+                let excess = (base.len() + uploaded.len()).saturating_sub(max_packs);
+                if excess > 0 {
+                    // The dropped packs' blobs are no longer in the chain, and the chain's
+                    // other blobs are not tracked per pack: keep only what this flush proved.
+                    persisted = up.persisted;
+                } else {
+                    persisted.extend(up.persisted);
+                }
+                for p in base.drain(..excess.min(base.len())) {
+                    report.warnings.push(format!(
+                        "pack {} left out of the manifest to stay within max_packs",
+                        p.key
+                    ));
+                    dropped.insert(p.key);
+                }
+            }
         } else {
-            let (up, per) = self
-                .upload_chunks(new_chunks, seq, "", &budget, &mut report)
-                .await?;
-            (uploaded, persisted) = (up, persisted.into_iter().chain(per).collect());
+            let up = self
+                .upload_plan(
+                    new_plan,
+                    max_packs.saturating_sub(base.len()),
+                    &persisted,
+                    seq,
+                    "",
+                    &budget,
+                    lim,
+                    &mut report,
+                )
+                .await;
+            if !up.failed.is_empty() && up.uploaded.is_empty() {
+                return Err(CacheError::BackendUnavailable(format!(
+                    "no pack could be published: {}",
+                    report.warnings.join("; ")
+                )));
+            }
+            requeue = up.failed;
+            requeue.extend(up.left);
+            deferred.extend(up.held);
+            persisted.extend(up.persisted);
+            uploaded = up.uploaded;
         }
         let deferred: HashSet<_> = deferred.into_iter().collect();
 
-        if uploaded.is_empty() && !compact && !degraded && !force {
+        if uploaded.is_empty() && !compact && !degraded && (!force || unchanged) {
             // Nothing of ours to publish (e.g. only action results waiting for their outputs).
+            report.blobs_pending = requeue.len() as u64;
+            report.partial = report.packs_failed > 0 || !report.warnings.is_empty();
             return Ok(Published {
+                requeue,
                 report,
                 keep: base,
                 dropped,
                 deferred,
-                rewrite_next: false,
+                rewrite_next: partial_rewrite,
                 persisted,
             });
         }
@@ -1435,7 +2107,11 @@ impl PackBackend {
                 .collect();
             let seen = self.foreign_packs(&listed, &mut dropped, true).await?;
             let overflows = listed.len() + seen.len() > max_packs;
-            if (compact || overflows) && !seen.is_empty() && rewrites < MAX_REPUBLISH {
+            if (compact || overflows)
+                && !seen.is_empty()
+                && rewrites < MAX_REPUBLISH
+                && !lim.past_cutoff(lim.margin * 2)
+            {
                 // A peer's pack must not outlive our rewrite (nor push the chain past
                 // max_packs): fold it in and upload again.
                 rewrites += 1;
@@ -1445,7 +2121,7 @@ impl PackBackend {
                     // Switching to a rewrite: the packs merged at plan time were never unpacked.
                     foreign.iter().chain(seen.iter()).cloned().collect()
                 };
-                let (absorbed, chunks, d) = self.rewrite_plan(&to_absorb, &keep_ac).await?;
+                let (absorbed, plan, d) = self.rewrite_plan(&to_absorb, &keep_ac).await?;
                 deferred.extend(d);
                 if !compact {
                     compact = true;
@@ -1460,10 +2136,19 @@ impl PackBackend {
                 base.retain(|p| !dropped.contains(&p.key));
                 late.extend(seen.into_iter().filter(|p| !absorbed.contains(&p.key)));
                 let tag = format!("c{rewrites}");
-                let (up, per) = self
-                    .upload_chunks(chunks, seq, &tag, &budget, &mut report)
-                    .await?;
-                (uploaded, persisted) = (up, per);
+                let none = HashSet::new();
+                let up = self
+                    .upload_plan(plan, max_packs, &none, seq, &tag, &budget, lim, &mut report)
+                    .await;
+                requeue.extend(up.left.iter().cloned());
+                deferred.extend(up.held.iter().cloned());
+                if !up.failed.is_empty() || up.uploaded.is_empty() {
+                    return Err(CacheError::BackendUnavailable(format!(
+                        "rewrite after a concurrent publish failed: {}",
+                        report.warnings.join("; ")
+                    )));
+                }
+                (uploaded, persisted) = (up.uploaded, up.persisted);
                 continue;
             }
             late.extend(seen);
@@ -1505,7 +2190,7 @@ impl PackBackend {
                 break listed;
             }
             attempt += 1;
-            if attempt > MAX_REPUBLISH {
+            if attempt > MAX_REPUBLISH || lim.past_cutoff(std::time::Duration::ZERO) {
                 warn!(
                     "a concurrent run keeps hiding our manifest; rewriting everything next flush"
                 );
@@ -1515,7 +2200,16 @@ impl PackBackend {
                 break listed;
             }
         };
+        let rewrite_next = rewrite_next || partial_rewrite;
+        let requeue: Blobs = requeue
+            .into_iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        report.blobs_pending = requeue.len() as u64;
+        report.partial = report.packs_failed > 0 || !report.warnings.is_empty();
         Ok(Published {
+            requeue,
             report,
             keep: written,
             dropped,
@@ -1534,6 +2228,8 @@ mod tests {
 
     use super::*;
 
+    type FailPredicate = fn(&str) -> bool;
+
     /// In-memory stand-in: immutable keys, newest-prefix-match restore.
     #[derive(Default)]
     struct FakeTransport {
@@ -1550,6 +2246,16 @@ mod tests {
         /// The next N saves answer "already exists" without storing anything, as a retried
         /// `CreateCacheEntry` does after its first reply was lost.
         ghost_exists: std::sync::atomic::AtomicUsize,
+        /// Saves of keys containing this text fail permanently, as a service refusing us would.
+        fail_saves: StdMutex<Option<FailPredicate>>,
+        /// Failures are transient (`BackendUnavailable`) instead of permanent (`Internal`).
+        fail_transient: bool,
+        /// HTTP status named by a permanent failure (default 403).
+        fail_http: Option<u16>,
+        /// Delay every save, to make a flush take measurable time.
+        save_delay: Option<std::time::Duration>,
+        /// Every key a save was attempted for, failed or not.
+        attempts: StdMutex<Vec<String>>,
     }
 
     impl FakeTransport {
@@ -1598,6 +2304,22 @@ mod tests {
 
         async fn save(&self, key: &str, data: Vec<u8>) -> Result<SaveOutcome, CacheError> {
             use std::sync::atomic::Ordering::SeqCst;
+            self.attempts.lock().unwrap().push(key.to_string());
+            if let Some(d) = self.save_delay {
+                tokio::time::sleep(d).await;
+            }
+            if let Some(fails) = *self.fail_saves.lock().unwrap() {
+                if fails(key) {
+                    return Err(if self.fail_transient {
+                        CacheError::BackendUnavailable("CreateCacheEntry: HTTP 503".into())
+                    } else {
+                        CacheError::Internal(format!(
+                            "CreateCacheEntry: HTTP {}",
+                            self.fail_http.unwrap_or(403)
+                        ))
+                    });
+                }
+            }
             let ghosts = self.ghost_exists.load(SeqCst);
             if ghosts > 0 {
                 self.ghost_exists.store(ghosts - 1, SeqCst);
@@ -1624,6 +2346,7 @@ mod tests {
             max_blob_bytes: 0,
             max_packs: 8,
             upload: true,
+            flush_deadline: std::time::Duration::ZERO,
             run_id: run.into(),
         }
     }
@@ -1666,6 +2389,7 @@ mod tests {
         let cas1 = put(&run1, EntryKind::CAS, b"first").await;
         let ac1 = put(&run1, EntryKind::AC, &ac_body("result-one")).await;
         let report = run1.flush().await.unwrap();
+        // The action result rides in the last blob pack.
         assert_eq!((report.packs_uploaded, report.blobs_uploaded), (1, 2));
 
         let run2 = PackBackend::open(cfg(&d2, "2-1"), t.clone()).await.unwrap();
@@ -1800,7 +2524,7 @@ mod tests {
         let t = Arc::new(FakeTransport::default());
         let dirs: Vec<_> = (0..3).map(|_| TempDir::new().unwrap()).collect();
         let mut c = cfg(&dirs[0], "1-1");
-        c.max_packs = 1;
+        c.max_packs = 2;
         let a = PackBackend::open(c, t.clone()).await.unwrap();
         let b = PackBackend::open(cfg(&dirs[1], "2-1"), t.clone())
             .await
@@ -1808,6 +2532,7 @@ mod tests {
         let ha = put(&a, EntryKind::CAS, b"from a").await;
         let hb = put(&b, EntryKind::CAS, b"from b").await;
         b.flush().await.unwrap();
+        a.state.lock().await.force_compact = true; // max_packs >= 2: force the rewrite
         assert!(a.flush().await.unwrap().compacted);
         let c = PackBackend::open(cfg(&dirs[2], "3-1"), t.clone())
             .await
@@ -2482,12 +3207,13 @@ mod tests {
         s.flush().await.unwrap();
         let (da, db) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         let mut ca = cfg(&da, "1-1");
-        ca.max_packs = 1;
+        ca.max_packs = 2;
         let a = PackBackend::open(ca, t.clone()).await.unwrap();
         let b = PackBackend::open(cfg(&db, "2-1"), t.clone()).await.unwrap();
         put_ac(&b, &key, ac_body("v2")).await;
         b.flush().await.unwrap();
         put(&a, EntryKind::CAS, b"x").await;
+        a.state.lock().await.force_compact = true; // max_packs >= 2: force the rewrite
         assert!(a.flush().await.unwrap().compacted);
         let dc = TempDir::new().unwrap();
         let c = PackBackend::open(cfg(&dc, "3-1"), t.clone()).await.unwrap();
@@ -2500,12 +3226,13 @@ mod tests {
         let key = "d".repeat(64);
         let (da, db) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         let mut ca = cfg(&da, "1-1");
-        ca.max_packs = 1;
+        ca.max_packs = 2;
         let a = PackBackend::open(ca, t.clone()).await.unwrap();
         let b = PackBackend::open(cfg(&db, "2-1"), t.clone()).await.unwrap();
         put_ac(&b, &key, ac_body("peer")).await;
         b.flush().await.unwrap();
         put_ac(&a, &key, ac_body("ours")).await;
+        a.state.lock().await.force_compact = true; // max_packs >= 2: force the rewrite
         assert!(a.flush().await.unwrap().compacted);
         assert!(survives(&t, EntryKind::AC, &key).await);
         let dc = TempDir::new().unwrap();
@@ -2787,7 +3514,7 @@ mod tests {
         let t = Arc::new(FakeTransport::default());
         let d = TempDir::new().unwrap();
         let mut c = cfg(&d, "1-1");
-        c.max_packs = 1;
+        c.max_packs = 2;
         let b = PackBackend::open(c, t.clone()).await.unwrap();
         let first = put(&b, EntryKind::CAS, b"first").await;
         b.flush().await.unwrap();
@@ -2799,6 +3526,7 @@ mod tests {
             action_result(&[(&"e".repeat(64), 5)]),
         )
         .await;
+        b.state.lock().await.force_compact = true; // max_packs >= 2: force the rewrite
         assert!(b.flush().await.unwrap().compacted);
         assert!(
             survives(&t, EntryKind::CAS, &first).await
@@ -3013,7 +3741,7 @@ mod tests {
         let t = Arc::new(FakeTransport::default());
         let (da, db) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         let mut ca = cfg(&da, "1-1");
-        ca.max_packs = 1;
+        ca.max_packs = 2;
         let a = PackBackend::open(ca, t.clone()).await.unwrap();
         let b = PackBackend::open(cfg(&db, "2-1"), t.clone()).await.unwrap();
         put(&b, EntryKind::CAS, b"peer").await;
@@ -3025,6 +3753,7 @@ mod tests {
             }
         }
         put(&a, EntryKind::CAS, b"ours").await;
+        a.state.lock().await.force_compact = true; // max_packs >= 2: force the rewrite
         assert!(a.flush().await.unwrap().compacted);
         assert!(newest_manifest_of(&t)
             .packs
@@ -3137,6 +3866,7 @@ mod tests {
             tree_cap: 1 << 10,
             persisted,
             tree_cache: Default::default(),
+            strict: false,
         }
     }
 
@@ -3335,9 +4065,10 @@ mod tests {
         seed_manifest(&t, "t-manifest-x-f1", &["t-pack-x-f1-0"]);
         let d = TempDir::new().unwrap();
         let mut c = cfg(&d, "1-1");
-        c.max_packs = 1;
+        c.max_packs = 2;
         let b = PackBackend::open(c, t.clone()).await.unwrap();
         put(&b, EntryKind::CAS, b"new").await;
+        b.state.lock().await.force_compact = true; // max_packs >= 2: force the rewrite
         assert!(b.flush().await.unwrap().compacted);
         assert!(b
             .state
@@ -3588,7 +4319,7 @@ mod tests {
         put_ac(&s, &key, ac_body("v1")).await;
         s.flush().await.unwrap();
         let mut ca = cfg(&dirs[1], "1-1");
-        ca.max_packs = 1;
+        ca.max_packs = 2;
         let a = PackBackend::open(ca, t.clone()).await.unwrap();
         let b = Arc::new(
             PackBackend::open(cfg(&dirs[2], "2-1"), t.clone())
@@ -3598,6 +4329,7 @@ mod tests {
         put_ac(&b, &key, ac_body("v2")).await;
         put(&a, EntryKind::CAS, b"x").await;
         *t.hook.lock().await = Some(("-pack-1-1-".into(), b.clone()));
+        a.state.lock().await.force_compact = true; // max_packs >= 2: force the rewrite
         assert!(a.flush().await.unwrap().compacted);
         let c = PackBackend::open(cfg(&dirs[3], "3-1"), t.clone())
             .await
@@ -3613,17 +4345,18 @@ mod tests {
         });
         let dirs: Vec<_> = (0..3).map(|_| TempDir::new().unwrap()).collect();
         let mut ca = cfg(&dirs[0], "1-1");
-        ca.max_packs = 1;
+        ca.max_packs = 2;
         let a = PackBackend::open(ca, t.clone()).await.unwrap();
         let mut cb = cfg(&dirs[1], "2-1");
-        cb.max_packs = 1;
+        cb.max_packs = 2;
         let b = Arc::new(PackBackend::open(cb, t.clone()).await.unwrap());
         let ha = put(&a, EntryKind::CAS, b"a").await;
         let hb = put(&b, EntryKind::CAS, b"b").await;
         *t.hook.lock().await = Some(("-pack-1-1-".into(), b.clone()));
+        a.state.lock().await.force_compact = true; // max_packs >= 2: force the rewrite
         a.flush().await.unwrap();
         let n = newest_manifest_of(&t.inner).packs.len();
-        assert!(n <= 1, "chain {n} > max_packs 1");
+        assert!(n <= 2, "chain {n} > max_packs 2");
         assert!(survives(&t, EntryKind::CAS, &ha).await && survives(&t, EntryKind::CAS, &hb).await);
     }
 
@@ -4041,5 +4774,1114 @@ mod tests {
         let j = judge(&d, 1 << 20, &persisted);
         let (kept, deferred) = triage_ac(&j, vec![(EntryKind::AC, h)]);
         assert!(kept.is_empty() && deferred.is_empty());
+    }
+
+    // ---- flush degrades instead of failing ----
+
+    /// `n` distinct 1 MiB blobs (one pack each at `cfg`'s pack size); mtimes ascend with `i`.
+    async fn put_packs(b: &PackBackend, n: usize, dir: &TempDir, salt: u8) -> Vec<String> {
+        let mut out = Vec::new();
+        for i in 0..n {
+            let mut data = noise(LIMIT);
+            data[0] = salt;
+            data[1] = i as u8;
+            let h = put(b, EntryKind::CAS, &data).await;
+            let f = std::fs::File::options()
+                .write(true)
+                .open(dir.path().join("CAS").join(&h))
+                .unwrap();
+            f.set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + i as u64),
+            )
+            .unwrap();
+            out.push(h);
+        }
+        out
+    }
+
+    async fn restored(t: &Arc<FakeTransport>, run: &str) -> (PackBackend, TempDir) {
+        let d = TempDir::new().unwrap();
+        (PackBackend::open(cfg(&d, run), t.clone()).await.unwrap(), d)
+    }
+
+    #[tokio::test]
+    async fn a_failing_pack_is_skipped_and_the_rest_is_published_with_a_warning() {
+        let t = Arc::new(FakeTransport::default());
+        *t.fail_saves.lock().unwrap() = Some(|k| k.contains("-f1-1"));
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        let hs = put_packs(&b, 4, &d, 1).await; // newest is hs[3]
+        let r = b.flush().await.expect("a partial flush is not an error");
+        assert!(r.partial, "{r:?}");
+        assert_eq!(
+            (r.packs_uploaded, r.packs_failed, r.blobs_pending),
+            (3, 1, 1)
+        );
+        assert!(r.manifest_key.is_some());
+        assert!(r.warnings.iter().any(|w| w.contains("-f1-1")), "{r:?}");
+
+        // Newest first: the failed pack is the second-newest blob; the others are published.
+        let (b2, _d2) = restored(&t, "2-1").await;
+        assert!(read(&b2, EntryKind::CAS, &hs[3]).await.is_some());
+        assert!(
+            read(&b2, EntryKind::CAS, &hs[2]).await.is_none(),
+            "the failed pack"
+        );
+        assert!(read(&b2, EntryKind::CAS, &hs[1]).await.is_some());
+        assert!(read(&b2, EntryKind::CAS, &hs[0]).await.is_some());
+
+        // The failed blobs stay pending and go out once the service accepts them.
+        *t.fail_saves.lock().unwrap() = None;
+        let r2 = b.flush().await.unwrap();
+        assert_eq!((r2.blobs_uploaded, r2.partial), (1, false), "{r2:?}");
+        let (b3, _d3) = restored(&t, "3-1").await;
+        for h in &hs {
+            assert!(read(&b3, EntryKind::CAS, h).await.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_service_that_refuses_every_pack_is_an_error_and_loses_nothing() {
+        let t = Arc::new(FakeTransport::default());
+        *t.fail_saves.lock().unwrap() = Some(|k| k.contains("-pack-"));
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        let hs = put_packs(&b, 2, &d, 2).await;
+        let e = b.flush().await.unwrap_err();
+        assert!(matches!(e, CacheError::BackendUnavailable(_)), "{e:?}");
+        assert!(e.to_string().contains("403"), "{e}");
+        *t.fail_saves.lock().unwrap() = None;
+        assert_eq!(b.flush().await.unwrap().blobs_uploaded, 2);
+        let (b2, _d2) = restored(&t, "2-1").await;
+        for h in &hs {
+            assert!(read(&b2, EntryKind::CAS, h).await.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn uploading_stops_after_a_run_of_failed_packs() {
+        let t = Arc::new(FakeTransport::default());
+        // Pack 0 succeeds, every later one fails.
+        *t.fail_saves.lock().unwrap() = Some(|k| k.contains("-pack-") && !k.ends_with("-f1-0"));
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        put_packs(&b, 8, &d, 3).await;
+        let r = b.flush().await.unwrap();
+        let tried = t
+            .attempts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.contains("-pack-"))
+            .count();
+        assert_eq!(tried, 1 + MAX_CONSECUTIVE_PACK_FAILURES as usize, "{r:?}");
+        assert_eq!(
+            (r.packs_uploaded, r.packs_failed, r.blobs_pending),
+            (1, MAX_CONSECUTIVE_PACK_FAILURES as u64, 7)
+        );
+        assert!(r.warnings.iter().any(|w| w.contains("in a row")), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn the_flush_deadline_publishes_what_was_uploaded_in_time() {
+        let t = Arc::new(FakeTransport {
+            save_delay: Some(std::time::Duration::from_millis(60)),
+            ..Default::default()
+        });
+        let d = TempDir::new().unwrap();
+        let mut c = cfg(&d, "1-1");
+        c.flush_deadline = std::time::Duration::from_millis(100);
+        let b = PackBackend::open(c, t.clone()).await.unwrap();
+        put_packs(&b, 8, &d, 4).await;
+        let r = b.flush().await.unwrap();
+        assert!(r.partial && r.manifest_key.is_some(), "{r:?}");
+        assert!(r.packs_uploaded >= 1 && r.packs_uploaded < 8, "{r:?}");
+        assert_eq!(r.blobs_pending, 8 - r.blobs_uploaded);
+        assert!(r.warnings.iter().any(|w| w.contains("deadline")), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cold_store_bigger_than_max_packs_publishes_the_newest_packs() {
+        let t = Arc::new(FakeTransport::default());
+        let d = TempDir::new().unwrap();
+        let mut c = cfg(&d, "1-1");
+        c.max_packs = 2;
+        let b = PackBackend::open(c, t.clone()).await.unwrap();
+        let hs = put_packs(&b, 5, &d, 5).await;
+        let r = b
+            .flush()
+            .await
+            .expect("exceeding max_packs must not fail the flush");
+        assert!(r.partial && r.compacted, "{r:?}");
+        assert_eq!((r.packs_uploaded, r.blobs_pending), (2, 3), "{r:?}");
+        assert!(newest_manifest_of(&t).packs.len() <= 2);
+        let (b2, _d2) = restored(&t, "2-1").await;
+        assert!(read(&b2, EntryKind::CAS, &hs[4]).await.is_some());
+        assert!(read(&b2, EntryKind::CAS, &hs[3]).await.is_some());
+        assert!(
+            read(&b2, EntryKind::CAS, &hs[0]).await.is_none(),
+            "the oldest is left out"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_partly_failed_rewrite_keeps_the_packs_it_would_have_replaced() {
+        let t = Arc::new(FakeTransport::default());
+        let (b1, d1) = restored(&t, "1-1").await;
+        let old = put_packs(&b1, 1, &d1, 6).await;
+        b1.flush().await.unwrap();
+        let first_pack = newest_manifest_of(&t).packs[0].key.clone();
+
+        let d2 = TempDir::new().unwrap();
+        let b2 = PackBackend::open(cfg(&d2, "2-1"), t.clone()).await.unwrap();
+        let fresh = put_packs(&b2, 2, &d2, 7).await;
+        b2.state.lock().await.force_compact = true;
+        *t.fail_saves.lock().unwrap() = Some(|k| k.contains("-f1-0"));
+        let r = b2.flush().await.unwrap();
+        assert!(r.partial && !r.compacted, "{r:?}");
+        let m = newest_manifest_of(&t);
+        assert!(
+            m.packs.iter().any(|p| p.key == first_pack),
+            "the old pack must stay listed while the rewrite is incomplete: {m:?}"
+        );
+
+        // The next flush retries the whole rewrite and everything is there afterwards.
+        *t.fail_saves.lock().unwrap() = None;
+        let r2 = b2.flush().await.unwrap();
+        assert!(r2.compacted && !r2.partial, "{r2:?}");
+        let (b3, _d3) = restored(&t, "3-1").await;
+        for h in old.iter().chain(&fresh) {
+            assert!(read(&b3, EntryKind::CAS, h).await.is_some());
+        }
+    }
+
+    // ---- dangling action results are not served ----
+
+    #[tokio::test]
+    async fn an_action_result_with_a_missing_output_is_a_miss_and_is_removed() {
+        let t = Arc::new(FakeTransport::default());
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t).await.unwrap();
+        let present = put(&b, EntryKind::CAS, b"present output").await;
+        let absent = hash_of('9');
+
+        let good = put_raw(&b, EntryKind::AC, "good", action_result(&[(&present, 14)])).await;
+        let bad = put_raw(
+            &b,
+            EntryKind::AC,
+            "bad",
+            action_result(&[(&present, 14), (&absent, 99)]),
+        )
+        .await;
+        let before = bazel_cache_proxy_core::stats::global()
+            .snapshot()
+            .dangling_ac_dropped;
+
+        assert!(read(&b, EntryKind::AC, &good).await.is_some());
+        assert!(b.contains(EntryKind::AC, &bad, -1).await.unwrap().is_none());
+        assert!(read(&b, EntryKind::AC, &bad).await.is_none());
+        assert!(
+            d.path().join("AC").join(&bad).exists(),
+            "a read must not delete it"
+        );
+        let after = bazel_cache_proxy_core::stats::global()
+            .snapshot()
+            .dangling_ac_dropped;
+        assert!(after > before);
+    }
+
+    #[tokio::test]
+    async fn stdout_stderr_and_tree_children_are_checked_too() {
+        let t = Arc::new(FakeTransport::default());
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t).await.unwrap();
+        let present = put(&b, EntryKind::CAS, b"present").await;
+        let absent = hash_of('8');
+
+        let out = ActionResult {
+            stdout_digest: digest(&absent, 5),
+            ..Default::default()
+        };
+        let err = ActionResult {
+            stderr_digest: digest(&absent, 5),
+            ..Default::default()
+        };
+        let tree = tree_with(&[(&present, 7)], &[(&absent, 5)]);
+        let tree_h = put(&b, EntryKind::CAS, &tree).await;
+        assert_eq!(tree_h, format!("{:x}", Sha256::digest(&tree)));
+        let ok_tree = tree_with(&[(&present, 7)], &[]);
+        put(&b, EntryKind::CAS, &ok_tree).await;
+
+        let acs = [
+            put_raw(&b, EntryKind::AC, "o", out.encode_to_vec()).await,
+            put_raw(&b, EntryKind::AC, "e", err.encode_to_vec()).await,
+            put_raw(&b, EntryKind::AC, "t", with_tree(&tree)).await,
+        ];
+        for h in &acs {
+            assert!(read(&b, EntryKind::AC, h).await.is_none(), "{h}");
+        }
+        let fine = put_raw(&b, EntryKind::AC, "ok", with_tree(&ok_tree)).await;
+        assert!(read(&b, EntryKind::AC, &fine).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_action_result_goes_dark_when_its_output_is_evicted_locally() {
+        let t = Arc::new(FakeTransport::default());
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t).await.unwrap();
+        let out = put(&b, EntryKind::CAS, b"output").await;
+        let ac = put_raw(&b, EntryKind::AC, "a", action_result(&[(&out, 6)])).await;
+        assert!(read(&b, EntryKind::AC, &ac).await.is_some());
+        b.delete(EntryKind::CAS, &out).await.unwrap();
+        assert!(read(&b, EntryKind::AC, &ac).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_empty_blob_and_an_undecodable_entry_are_still_served() {
+        let t = Arc::new(FakeTransport::default());
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t).await.unwrap();
+        let empty = put_raw(
+            &b,
+            EntryKind::AC,
+            "e",
+            action_result(&[(&format!("{:x}", Sha256::digest(b"")), 0)]),
+        )
+        .await;
+        assert!(read(&b, EntryKind::AC, &empty).await.is_some());
+        let junk = put_raw(&b, EntryKind::AC, "j", vec![0xff; 8]).await;
+        assert!(read(&b, EntryKind::AC, &junk).await.is_some());
+    }
+
+    // ---- action results survive cut-offs, and are never published ahead of their blobs ----
+
+    fn ac_for(hs: &[String]) -> Vec<u8> {
+        let outs: Vec<(&str, i64)> = hs.iter().map(|h| (h.as_str(), LIMIT as i64)).collect();
+        action_result(&outs)
+    }
+
+    #[tokio::test]
+    async fn blobs_are_uploaded_before_action_results() {
+        let t = Arc::new(FakeTransport::default());
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        let hs = put_packs(&b, 2, &d, 11).await;
+        put_raw(&b, EntryKind::AC, "ac", ac_for(&hs)).await;
+        b.flush().await.unwrap();
+        let order: Vec<String> = t.attempts.lock().unwrap().clone();
+        let ac_at = order.iter().position(|k| k.contains("a-0")).unwrap();
+        let last_cas = order
+            .iter()
+            .rposition(|k| k.contains("-pack-") && !k.contains("a-0"))
+            .unwrap();
+        assert!(last_cas < ac_at, "{order:?}");
+    }
+
+    #[tokio::test]
+    async fn the_max_packs_cut_keeps_the_action_result_pack() {
+        let t = Arc::new(FakeTransport::default());
+        let d = TempDir::new().unwrap();
+        let mut c = cfg(&d, "1-1");
+        c.max_packs = 3;
+        let b = PackBackend::open(c, t.clone()).await.unwrap();
+        let hs = put_packs(&b, 5, &d, 12).await;
+        // Names only the two newest blobs, which are inside the cut.
+        let ac = put_raw(&b, EntryKind::AC, "ac", ac_for(&hs[3..])).await;
+        let r = b.flush().await.unwrap();
+        assert_eq!(r.packs_uploaded, 3, "{r:?}");
+        let (b2, _d2) = restored(&t, "2-1").await;
+        assert!(
+            read(&b2, EntryKind::AC, &ac).await.is_some(),
+            "the AC must survive the cut"
+        );
+        assert!(read(&b2, EntryKind::CAS, &hs[0]).await.is_none());
+        assert_eq!(r.blobs_pending, 3, "the cut blobs are offered again: {r:?}");
+    }
+
+    #[tokio::test]
+    async fn the_deadline_cut_keeps_the_action_result_pack() {
+        let t = Arc::new(FakeTransport {
+            save_delay: Some(std::time::Duration::from_millis(60)),
+            ..Default::default()
+        });
+        let d = TempDir::new().unwrap();
+        let mut c = cfg(&d, "1-1");
+        c.flush_deadline = std::time::Duration::from_millis(100);
+        let b = PackBackend::open(c, t.clone()).await.unwrap();
+        let hs = put_packs(&b, 8, &d, 13).await;
+        // Names the newest blob, which is uploaded first and so is inside the cut.
+        let ac = put_raw(&b, EntryKind::AC, "ac", ac_for(&hs[7..])).await;
+        let r = b.flush().await.unwrap();
+        assert!(r.partial && r.packs_uploaded < 9, "{r:?}");
+        let (b2, _d2) = restored(&t, "2-1").await;
+        assert!(read(&b2, EntryKind::AC, &ac).await.is_some(), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn an_action_result_is_not_published_when_its_blob_pack_failed() {
+        let t = Arc::new(FakeTransport::default());
+        // The newest blob (pack 0) fails; the AC names it.
+        *t.fail_saves.lock().unwrap() = Some(|k| k.ends_with("-f1-0"));
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        let hs = put_packs(&b, 3, &d, 14).await;
+        let ac = put_raw(&b, EntryKind::AC, "ac", ac_for(&hs[2..])).await;
+        let r = b.flush().await.unwrap();
+        assert!(r.partial, "{r:?}");
+        assert!(
+            !t.entries
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(k, _)| k.contains("a-0")),
+            "AC pack published"
+        );
+        let (b2, _d2) = restored(&t, "2-1").await;
+        assert!(read(&b2, EntryKind::AC, &ac).await.is_none());
+        // Once the service takes the blob, the next flush publishes the action result.
+        *t.fail_saves.lock().unwrap() = None;
+        b.flush().await.unwrap();
+        let (b3, _d3) = restored(&t, "3-1").await;
+        assert!(read(&b3, EntryKind::AC, &ac).await.is_some());
+    }
+
+    // ---- a blob that can never be uploaded stops failing the flush ----
+
+    #[tokio::test]
+    async fn a_blob_whose_own_pack_keeps_failing_is_quarantined() {
+        let t = Arc::new(FakeTransport {
+            fail_http: Some(413),
+            ..Default::default()
+        });
+        // The newest blob is the poison one: its pack (index 0) always fails.
+        *t.fail_saves.lock().unwrap() = Some(|k| k.contains("-pack-") && k.ends_with("-0"));
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        let hs = put_packs(&b, 3, &d, 15).await;
+        for _ in 0..MAX_BLOB_FAILURES {
+            let _ = b.flush().await;
+        }
+        let before = t.attempts.lock().unwrap().len();
+        let r = b.flush().await.unwrap();
+        assert_eq!(r.skipped_reason.as_deref(), Some("no new blobs"), "{r:?}");
+        assert_eq!(
+            t.attempts.lock().unwrap().len(),
+            before,
+            "no further attempts"
+        );
+        assert!(
+            read(&b, EntryKind::CAS, &hs[2]).await.is_some(),
+            "still served locally"
+        );
+        // A rewrite does not bring it back either.
+        b.state.lock().await.force_compact = true;
+        *t.fail_saves.lock().unwrap() = None;
+        let r = b.flush().await.unwrap();
+        assert!(!r.partial && r.compacted, "{r:?}");
+        let (b2, _d2) = restored(&t, "2-1").await;
+        assert!(read(&b2, EntryKind::CAS, &hs[2]).await.is_none());
+        assert!(read(&b2, EntryKind::CAS, &hs[1]).await.is_some());
+    }
+
+    // ---- verdict cache ----
+
+    #[tokio::test]
+    async fn a_verdict_is_reused_until_it_expires_and_is_counted_once() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let t = Arc::new(FakeTransport::default());
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t).await.unwrap();
+        b.ac_verdict_ttl_ms.store(60_000, Relaxed);
+        let data = b"late output";
+        let h = format!("{:x}", Sha256::digest(data));
+        let ac = put_raw(
+            &b,
+            EntryKind::AC,
+            "a",
+            action_result(&[(&h, data.len() as i64)]),
+        )
+        .await;
+        assert!(read(&b, EntryKind::AC, &ac).await.is_none());
+        put(&b, EntryKind::CAS, data).await; // the output arrives
+        assert!(
+            read(&b, EntryKind::AC, &ac).await.is_none(),
+            "cached verdict within the ttl"
+        );
+        b.ac_verdict_ttl_ms.store(0, Relaxed);
+        assert!(
+            read(&b, EntryKind::AC, &ac).await.is_some(),
+            "re-judged after the ttl"
+        );
+    }
+
+    // ---- round 2 ----
+
+    #[tokio::test]
+    async fn a_rewrite_that_yields_no_packs_never_wipes_the_published_chain() {
+        let t = Arc::new(FakeTransport::default());
+        let (b1, d1) = restored(&t, "1-1").await;
+        let hs = put_packs(&b1, 2, &d1, 21).await;
+        b1.flush().await.unwrap();
+        let chain = newest_manifest_of(&t).packs.len();
+        assert!(chain >= 1);
+
+        let d2 = TempDir::new().unwrap();
+        let mut b2 = PackBackend::open(cfg(&d2, "2-1"), t.clone()).await.unwrap();
+        // Bypass validation: a one-pack budget reserves its only slot for action results.
+        b2.cfg.max_packs = 1;
+        let new = put_packs(&b2, 1, &d2, 22).await;
+        put_raw(&b2, EntryKind::AC, "ac", ac_for(&new)).await;
+        b2.state.lock().await.force_compact = true;
+        let _ = b2.flush().await;
+        assert!(
+            newest_manifest_of(&t).packs.len() >= chain,
+            "the chain shrank: {:?}",
+            newest_manifest_of(&t)
+        );
+        let (b3, _d3) = restored(&t, "3-1").await;
+        for h in &hs {
+            assert!(read(&b3, EntryKind::CAS, h).await.is_some());
+        }
+    }
+
+    #[test]
+    fn one_pack_is_not_a_valid_budget() {
+        let d = TempDir::new().unwrap();
+        let mut c = cfg(&d, "1-1");
+        c.max_packs = 1;
+        assert!(c.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn time_spent_waiting_for_the_flush_lock_counts_against_the_deadline() {
+        let t = Arc::new(FakeTransport::default());
+        let d = TempDir::new().unwrap();
+        let mut c = cfg(&d, "1-1");
+        c.flush_deadline = std::time::Duration::from_millis(150);
+        let b = Arc::new(PackBackend::open(c, t.clone()).await.unwrap());
+        put_packs(&b, 3, &d, 23).await;
+        let guard = b.flush_lock.lock().await; // another flush is running
+        let b2 = b.clone();
+        let flush = tokio::spawn(async move { b2.flush().await });
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        drop(guard);
+        let r = flush.await.unwrap();
+        // The deadline was spent while waiting: no blob pack was started.
+        assert!(r.is_err(), "{r:?}");
+        assert!(
+            t.attempts.lock().unwrap().is_empty(),
+            "uploads started past the deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cutoff_leaves_time_for_the_manifest_and_never_overruns() {
+        let t = Arc::new(FakeTransport {
+            save_delay: Some(std::time::Duration::from_millis(50)),
+            ..Default::default()
+        });
+        let d = TempDir::new().unwrap();
+        let mut c = cfg(&d, "1-1");
+        c.max_packs = 32;
+        let b = PackBackend::open(c, t.clone()).await.unwrap();
+        let hs = put_packs(&b, 12, &d, 24).await;
+        let ac = put_raw(&b, EntryKind::AC, "ac", ac_for(&hs[11..])).await;
+        let start = tokio::time::Instant::now();
+        let cutoff = start + std::time::Duration::from_millis(600);
+        let r = b.flush_by(Some(cutoff)).await.unwrap();
+        // Slack for timer and scheduler jitter on a loaded runner (CI saw 0.2 ms over); an upload
+        // or manifest that ignored the cutoff would overrun by a whole 50 ms step or more.
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(630),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(r.partial && r.manifest_key.is_some(), "{r:?}");
+        // Whatever was uploaded is reachable from the manifest.
+        let (b2, _d2) = restored(&t, "2-1").await;
+        assert!(read(&b2, EntryKind::CAS, &hs[11]).await.is_some());
+        assert!(read(&b2, EntryKind::AC, &ac).await.is_some(), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn new_action_results_ride_in_the_last_blob_pack() {
+        let t = Arc::new(FakeTransport::default());
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        put_packs(&b, 2, &d, 25).await;
+        // The oldest blob is small, so its pack (the last one) has room for the result.
+        let small = put(&b, EntryKind::CAS, b"small output").await;
+        std::fs::File::options()
+            .write(true)
+            .open(d.path().join("CAS").join(&small))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(10))
+            .unwrap();
+        let ac = put_raw(&b, EntryKind::AC, "ac", action_result(&[(&small, 12)])).await;
+        let r = b.flush().await.unwrap();
+        assert_eq!(
+            r.packs_uploaded, 3,
+            "no extra pack for the action result: {r:?}"
+        );
+        assert!(!t.attempts.lock().unwrap().iter().any(|k| k.contains("a-0")));
+        let (b2, _d2) = restored(&t, "2-1").await;
+        assert!(read(&b2, EntryKind::AC, &ac).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_action_result_in_a_failed_last_pack_is_held_then_published() {
+        let t = Arc::new(FakeTransport::default());
+        // The last (oldest) blob pack fails; the action result names that blob.
+        *t.fail_saves.lock().unwrap() = Some(|k| k.ends_with("-f1-2"));
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        let hs = put_packs(&b, 3, &d, 26).await;
+        let ac = put_raw(&b, EntryKind::AC, "ac", ac_for(&hs[..1])).await;
+        let r = b.flush().await.unwrap();
+        assert!(r.partial, "{r:?}");
+        let (b2, _d2) = restored(&t, "2-1").await;
+        assert!(read(&b2, EntryKind::AC, &ac).await.is_none());
+        assert!(read(&b2, EntryKind::CAS, &hs[2]).await.is_some());
+        *t.fail_saves.lock().unwrap() = None;
+        b.flush().await.unwrap();
+        let (b3, _d3) = restored(&t, "3-1").await;
+        assert!(read(&b3, EntryKind::AC, &ac).await.is_some());
+        assert!(read(&b3, EntryKind::CAS, &hs[0]).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn blobs_of_packs_dropped_to_fit_max_packs_stop_counting_as_persisted() {
+        let t = Arc::new(FakeTransport::default());
+        let (b1, d1) = restored(&t, "1-1").await;
+        let old = put_packs(&b1, 1, &d1, 27).await;
+        b1.flush().await.unwrap();
+        let (b1b, d1b) = restored(&t, "1-2").await;
+        put_packs(&b1b, 1, &d1b, 28).await;
+        b1b.flush().await.unwrap();
+
+        let d2 = TempDir::new().unwrap();
+        let mut c = cfg(&d2, "2-1");
+        c.max_packs = 2;
+        let b2 = PackBackend::open(c, t.clone()).await.unwrap();
+        assert!(b2.state.lock().await.persisted.contains(&old[0]));
+        for h in put_packs(&b2, 2, &d2, 29).await {
+            // Newer than everything restored, so the rewrite uploads these first.
+            std::fs::File::options()
+                .write(true)
+                .open(d2.path().join("CAS").join(h))
+                .unwrap()
+                .set_modified(std::time::SystemTime::now())
+                .unwrap();
+        }
+        b2.state.lock().await.force_compact = true;
+        *t.fail_saves.lock().unwrap() = Some(|k| k.ends_with("-f1-0"));
+        let r = b2.flush().await.unwrap();
+        assert!(r.partial, "{r:?}");
+        let st = b2.state.lock().await;
+        assert!(st.packs.len() <= 2, "{:?}", st.packs);
+        assert!(
+            !st.persisted.contains(&old[0]),
+            "a blob of a pack left out of the manifest is not in the chain"
+        );
+    }
+
+    #[tokio::test]
+    async fn quarantine_is_reported_expires_and_ignores_transient_errors() {
+        // Transient failures never quarantine.
+        let t = Arc::new(FakeTransport {
+            fail_transient: true,
+            ..Default::default()
+        });
+        *t.fail_saves.lock().unwrap() = Some(|k| k.contains("-pack-") && k.ends_with("-0"));
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        put_packs(&b, 2, &d, 30).await;
+        for _ in 0..MAX_BLOB_FAILURES + 1 {
+            let _ = b.flush().await;
+        }
+        assert!(b.state.lock().await.quarantined.is_empty());
+
+        // Permanent ones do, and the count is reported.
+        let t = Arc::new(FakeTransport {
+            fail_http: Some(413),
+            ..Default::default()
+        });
+        *t.fail_saves.lock().unwrap() = Some(|k| k.ends_with("-0") && !k.contains("-f4-"));
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        put_packs(&b, 2, &d, 31).await;
+        for _ in 0..MAX_BLOB_FAILURES {
+            let _ = b.flush().await;
+        }
+        assert_eq!(b.state.lock().await.quarantined.len(), 1);
+        let fresh = put(&b, EntryKind::CAS, b"something new").await;
+        // Older than the poison blob, so its pack comes later and succeeds.
+        std::fs::File::options()
+            .write(true)
+            .open(d.path().join("CAS").join(&fresh))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(5))
+            .unwrap();
+        let r = b.flush().await.unwrap();
+        assert_eq!(r.blobs_quarantined, 1, "{r:?}");
+        assert!(
+            bazel_cache_proxy_core::stats::global()
+                .snapshot()
+                .blobs_quarantined
+                >= 1
+        );
+
+        // After the ttl it is offered again.
+        b.state.lock().await.quarantine_ttl = std::time::Duration::ZERO;
+        *t.fail_saves.lock().unwrap() = None;
+        let r = b.flush().await.unwrap();
+        assert!(r.blobs_uploaded >= 1, "{r:?}");
+        assert!(b.state.lock().await.quarantined.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_quarantined_blob_that_is_already_in_the_chain_still_goes_into_a_rewrite() {
+        let t = Arc::new(FakeTransport::default());
+        let (b1, d1) = restored(&t, "1-1").await;
+        let hs = put_packs(&b1, 1, &d1, 32).await;
+        b1.flush().await.unwrap();
+        let d2 = TempDir::new().unwrap();
+        let b2 = PackBackend::open(cfg(&d2, "2-1"), t.clone()).await.unwrap();
+        b2.state
+            .lock()
+            .await
+            .quarantined
+            .insert((EntryKind::CAS, hs[0].clone()), std::time::Instant::now());
+        // Something new to publish, so the rewrite is not a no-op.
+        put(&b2, EntryKind::CAS, b"another new blob").await;
+        b2.state.lock().await.force_compact = true;
+        b2.flush().await.unwrap();
+        let (b3, _d3) = restored(&t, "3-1").await;
+        assert!(read(&b3, EntryKind::CAS, &hs[0]).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_rewritten_action_result_is_re_judged_within_the_ttl() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let t = Arc::new(FakeTransport::default());
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t).await.unwrap();
+        b.ac_verdict_ttl_ms.store(600_000, Relaxed);
+        let out = put(&b, EntryKind::CAS, b"output").await;
+        let absent = hash_of('6');
+        let ac = put_raw(&b, EntryKind::AC, "a", action_result(&[(&absent, 5)])).await;
+        assert!(read(&b, EntryKind::AC, &ac).await.is_none());
+        // The same entry is rewritten with outputs that exist; its mtime moves forward.
+        put_raw(&b, EntryKind::AC, "a", action_result(&[(&out, 6)])).await;
+        let f = std::fs::File::options()
+            .write(true)
+            .open(d.path().join("AC").join(&ac))
+            .unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            read(&b, EntryKind::AC, &ac).await.is_some(),
+            "a stale verdict outlived a rewrite"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_action_result_held_for_missing_blobs_is_given_up_after_a_few_flushes() {
+        let t = Arc::new(FakeTransport {
+            fail_transient: true,
+            ..Default::default()
+        });
+        // The pack of the blob the action result names always fails; others succeed.
+        *t.fail_saves.lock().unwrap() = Some(|k| k.contains("-pack-") && k.ends_with("-0"));
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        let hs = put_packs(&b, 1, &d, 33).await;
+        // The newest blob, so its pack is always index 0: the one that fails.
+        std::fs::File::options()
+            .write(true)
+            .open(d.path().join("CAS").join(&hs[0]))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+            .unwrap();
+        let ac = put_raw(&b, EntryKind::AC, "ac", ac_for(&hs)).await;
+        for i in 0..(MAX_DEFERRED_FLUSHES + 3) {
+            let mut data = noise(LIMIT);
+            data[0] = 99;
+            data[1] = i as u8;
+            put(&b, EntryKind::CAS, &data).await; // keeps each flush partly successful
+            let _ = b.flush().await;
+        }
+        let st = b.state.lock().await;
+        assert!(!st.new_blobs.contains(&(EntryKind::AC, ac)), "held forever");
+    }
+
+    // ---- round 3 ----
+
+    #[tokio::test]
+    async fn only_errors_that_name_the_blob_quarantine_it() {
+        for (code, quarantined) in [
+            (401, false),
+            (403, false),
+            (429, false),
+            (400, true),
+            (413, true),
+            (422, true),
+        ] {
+            let t = Arc::new(FakeTransport {
+                fail_http: Some(code),
+                ..Default::default()
+            });
+            *t.fail_saves.lock().unwrap() =
+                Some(|k| k.ends_with("-f1-0") || k.ends_with("-f2-0") || k.ends_with("-f3-0"));
+            let d = TempDir::new().unwrap();
+            let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+            put_packs(&b, 2, &d, 40).await;
+            for _ in 0..MAX_BLOB_FAILURES {
+                let _ = b.flush().await;
+            }
+            assert_eq!(
+                !b.state.lock().await.quarantined.is_empty(),
+                quarantined,
+                "HTTP {code}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_with_nothing_to_upload_does_not_republish_the_manifest_every_flush() {
+        let t = Arc::new(FakeTransport::default());
+        let (b1, d1) = restored(&t, "1-1").await;
+        let hs = put_packs(&b1, 2, &d1, 41).await;
+        put_raw(&b1, EntryKind::AC, "ac", ac_for(&hs)).await;
+        b1.flush().await.unwrap();
+
+        let d2 = TempDir::new().unwrap();
+        let mut b2 = PackBackend::open(cfg(&d2, "2-1"), t.clone()).await.unwrap();
+        b2.cfg.max_packs = 1; // bypasses validation: the rewrite finds nothing it may upload
+        b2.state.lock().await.force_compact = true;
+        let manifests = |t: &FakeTransport| {
+            t.entries
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| k.contains("-manifest-"))
+                .count()
+        };
+        let before = manifests(&t);
+        b2.flush().await.unwrap();
+        b2.flush().await.unwrap();
+        assert_eq!(
+            manifests(&t),
+            before,
+            "identical manifests were republished"
+        );
+        assert!(
+            !b2.state.lock().await.force_compact,
+            "asked for the same pointless rewrite again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_merged_pack_requeues_its_blobs_and_not_the_results_that_still_got_out() {
+        let t = Arc::new(FakeTransport::default());
+        // Pack 0 is the big newest blob; pack 1 is the small oldest blob plus the action result.
+        *t.fail_saves.lock().unwrap() = Some(|k| k.ends_with("-f1-1"));
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        let big = put_packs(&b, 1, &d, 42).await;
+        let small = put(&b, EntryKind::CAS, b"small output").await;
+        std::fs::File::options()
+            .write(true)
+            .open(d.path().join("CAS").join(&small))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(10))
+            .unwrap();
+        // Names the blob of the pack that goes out, so it is publishable on its own.
+        let ac = put_raw(&b, EntryKind::AC, "ac", ac_for(&big)).await;
+        let r = b.flush().await.unwrap();
+        assert!(r.partial, "{r:?}");
+        let st = b.state.lock().await;
+        assert!(
+            st.new_blobs.contains(&(EntryKind::CAS, small.clone())),
+            "the failed blob is requeued"
+        );
+        assert!(
+            !st.new_blobs.contains(&(EntryKind::AC, ac.clone())),
+            "the action result was published in a pack of its own and must not be sent again"
+        );
+        drop(st);
+        let (b2, _d2) = restored(&t, "2-1").await;
+        assert!(read(&b2, EntryKind::AC, &ac).await.is_some());
+        assert!(read(&b2, EntryKind::CAS, &small).await.is_none());
+    }
+    // ---- property test: random runs, failures and crashes converge without dangling results ----
+    // Seeds: R3_SEEDS (default 20). R3_EVICT=1 also evicts published packs at random and skips
+    // the no-loss checks. R3_MAXPACKS sets max_packs (default 4).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    struct Flaky {
+        inner: FakeTransport,
+        fail_pct: std::sync::atomic::AtomicU64,
+        internal: std::sync::atomic::AtomicBool,
+        rng: StdMutex<Rng>,
+    }
+
+    #[async_trait]
+    impl CacheTransport for Flaky {
+        async fn restore(
+            &self,
+            k: &str,
+            p: &[String],
+        ) -> Result<Option<RestoredEntry>, CacheError> {
+            self.inner.restore(k, p).await
+        }
+        async fn exists(&self, k: &str) -> Result<bool, CacheError> {
+            self.inner.exists(k).await
+        }
+        async fn save(&self, key: &str, data: Vec<u8>) -> Result<SaveOutcome, CacheError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let pct = self.fail_pct.load(SeqCst);
+            if pct > 0 && self.rng.lock().unwrap().below(100) < pct {
+                return Err(if self.internal.load(SeqCst) {
+                    CacheError::Internal("HTTP 413".into())
+                } else {
+                    CacheError::BackendUnavailable("HTTP 503".into())
+                });
+            }
+            self.inner.save(key, data).await
+        }
+    }
+
+    fn local_set(b: &PackBackend) -> Vec<(EntryKind, String)> {
+        PackBackend::list_local(&b.cfg.root)
+    }
+
+    async fn ac_outputs(b: &PackBackend, h: &str) -> Vec<String> {
+        let mut r = b.local.get(EntryKind::AC, h, -1).await.unwrap().unwrap();
+        let mut v = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut r, &mut v)
+            .await
+            .unwrap();
+        ActionResult::decode(v.as_slice())
+            .unwrap()
+            .output_files
+            .into_iter()
+            .filter_map(|o| o.digest.map(|d| d.hash))
+            .collect()
+    }
+
+    async fn one_seed(seed: u64, max_packs: usize, evict: bool) -> Result<(), String> {
+        let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+        let t = Arc::new(Flaky {
+            inner: FakeTransport::default(),
+            fail_pct: 0.into(),
+            internal: std::sync::atomic::AtomicBool::new(false),
+            rng: StdMutex::new(Rng(seed ^ 0xABCDEF | 1)),
+        });
+        let mut prev_restored: HashSet<String> = HashSet::new();
+        let mut counter = 0u64;
+        for run in 0..6 {
+            let d = TempDir::new().unwrap();
+            let mut c = cfg(&d, &format!("{run}-1"));
+            c.max_packs = max_packs;
+            c.max_pack_bytes = 1 << 20;
+            let b = PackBackend::open(c, t.clone()).await.unwrap();
+            // invariant A on restore
+            for (k, h) in local_set(&b) {
+                if k == EntryKind::AC {
+                    for o in ac_outputs(&b, &h).await {
+                        if !local_set(&b).contains(&(EntryKind::CAS, o.clone())) {
+                            return Err(format!(
+                                "seed {seed} run {run}: restored AC {h} lacks blob {o}"
+                            ));
+                        }
+                    }
+                }
+            }
+            if !evict {
+                let now: HashSet<String> = local_set(&b).into_iter().map(|x| x.1).collect();
+                for h in &prev_restored {
+                    if !now.contains(h) {
+                        return Err(format!("seed {seed} run {run}: lost published blob {h}"));
+                    }
+                }
+            }
+            let ops = 3 + rng.below(25);
+            for _ in 0..ops {
+                counter += 1;
+                match rng.below(10) {
+                    0..=4 => {
+                        let n = 1 + rng.below(3000) as usize;
+                        let mut data = noise(n);
+                        data.extend_from_slice(&counter.to_le_bytes());
+                        put(&b, EntryKind::CAS, &data).await;
+                    }
+                    5..=7 => {
+                        let cas: Vec<_> = local_set(&b)
+                            .into_iter()
+                            .filter(|x| x.0 == EntryKind::CAS)
+                            .collect();
+                        if cas.is_empty() {
+                            continue;
+                        }
+                        let k = 1 + rng.below(3) as usize;
+                        let mut outs = Vec::new();
+                        for _ in 0..k {
+                            let h = cas[rng.below(cas.len() as u64) as usize].1.clone();
+                            outs.push(h);
+                        }
+                        let o: Vec<(&str, i64)> = outs.iter().map(|h| (h.as_str(), 1i64)).collect();
+                        put_raw(
+                            &b,
+                            EntryKind::AC,
+                            &format!("ac{counter}"),
+                            action_result(&o),
+                        )
+                        .await;
+                    }
+                    8 => {
+                        t.fail_pct
+                            .store(rng.below(100), std::sync::atomic::Ordering::SeqCst);
+                        t.internal
+                            .store(rng.below(2) == 0, std::sync::atomic::Ordering::SeqCst);
+                        let _ = b.flush().await;
+                    }
+                    _ => {
+                        if evict {
+                            let mut e = t.inner.entries.lock().unwrap();
+                            let packs: Vec<usize> = e
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, (k, _))| k.contains("-pack-"))
+                                .map(|(i, _)| i)
+                                .collect();
+                            if !packs.is_empty() && rng.below(3) == 0 {
+                                let i = packs[rng.below(packs.len() as u64) as usize];
+                                e.remove(i);
+                            }
+                        }
+                    }
+                }
+            }
+            if rng.below(3) == 0 {
+                // crash: no final flush
+                let r = restored_set(&t, max_packs).await;
+                prev_restored = r;
+                continue;
+            }
+            // failures stop; convergence
+            t.fail_pct.store(0, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..5 {
+                b.flush()
+                    .await
+                    .map_err(|e| format!("seed {seed}: clean flush err {e}"))?;
+            }
+            let loc = local_set(&b);
+            let fresh = TempDir::new().unwrap();
+            let mut c2 = cfg(&fresh, "z-9");
+            c2.max_packs = max_packs;
+            let rb = PackBackend::open(c2, t.clone()).await.unwrap();
+            let rest = local_set(&rb);
+            let n_packs = {
+                let e = t.inner.entries.lock().unwrap();
+                e.iter()
+                    .rev()
+                    .find(|(k, _)| k.contains("-manifest-"))
+                    .map_or(0, |(_, d)| {
+                        serde_json::from_slice::<Manifest>(d).unwrap().packs.len()
+                    })
+            };
+            if !evict && n_packs < max_packs {
+                for x in &loc {
+                    if x.0 == EntryKind::CAS && !rest.contains(x) {
+                        let st = b.state.lock().await;
+                        let q = st.quarantined.keys().any(|k| k.1 == x.1);
+                        if q {
+                            continue;
+                        }
+                        return Err(format!("seed {seed} run {run}: CAS {} not converged; new_blobs={} force={} degraded={} failures={:?} deferred={:?}", x.1, st.new_blobs.len(), st.force_compact, st.degraded, st.blob_failures.len(), st.deferred_age.len()));
+                    }
+                }
+                for x in &loc {
+                    if x.0 == EntryKind::AC {
+                        let outs = ac_outputs(&b, &x.1).await;
+                        let qh: Vec<String> = b
+                            .state
+                            .lock()
+                            .await
+                            .quarantined
+                            .keys()
+                            .map(|k| k.1.clone())
+                            .collect();
+                        let ok = outs
+                            .iter()
+                            .all(|o| loc.contains(&(EntryKind::CAS, o.clone())) && !qh.contains(o));
+                        if ok && !rest.contains(x) {
+                            return Err(format!(
+                                "seed {seed} run {run}: AC {} starved (packs {n_packs})",
+                                x.1
+                            ));
+                        }
+                    }
+                }
+            }
+            for (k, h) in &rest {
+                if *k == EntryKind::AC {
+                    for o in ac_outputs(&rb, h).await {
+                        if !rest.contains(&(EntryKind::CAS, o.clone())) {
+                            return Err(format!(
+                                "seed {seed} run {run}: published AC {h} lacks blob {o}"
+                            ));
+                        }
+                    }
+                }
+            }
+            prev_restored = rest.into_iter().map(|x| x.1).collect();
+        }
+        Ok(())
+    }
+
+    async fn restored_set(t: &Arc<Flaky>, max_packs: usize) -> HashSet<String> {
+        let fresh = TempDir::new().unwrap();
+        let mut c2 = cfg(&fresh, "y-9");
+        c2.max_packs = max_packs;
+        let rb = PackBackend::open(c2, t.clone()).await.unwrap();
+        local_set(&rb).into_iter().map(|x| x.1).collect()
+    }
+
+    #[tokio::test]
+    async fn random_runs_with_failures_and_crashes_converge() {
+        let n: u64 = std::env::var("R3_SEEDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20);
+        let evict = std::env::var("R3_EVICT").is_ok();
+        let mp: usize = std::env::var("R3_MAXPACKS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4);
+        let mut errs = Vec::new();
+        for s in 1..=n {
+            if let Err(e) = one_seed(s, mp, evict).await {
+                errs.push(e);
+            }
+        }
+        assert!(
+            errs.is_empty(),
+            "{} failures:\n{}",
+            errs.len(),
+            errs.iter().take(10).cloned().collect::<Vec<_>>().join("\n")
+        );
     }
 }
