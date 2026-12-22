@@ -142,7 +142,10 @@ async fn run() {
 
             // Servers stop on SIGTERM/Ctrl-C; publish pending writes before exiting.
             let bound = std::time::Duration::from_secs(cfg.shutdown_flush_timeout_secs);
-            let flushed = bounded_flush(backend.flush(), bound).await;
+            // The backend aims to finish a little before the hard bound so it can wind down.
+            let cutoff = tokio::time::Instant::now()
+                + bound.saturating_sub(std::time::Duration::from_secs(2));
+            let flushed = bounded_flush(backend.flush_by(Some(cutoff)), bound).await;
             // Logged even when the flush failed: the hit rate is still the useful part.
             tracing::info!("{}", bazel_cache_proxy_core::stats::global().log_line());
             match flushed {

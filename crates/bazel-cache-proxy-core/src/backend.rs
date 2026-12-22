@@ -24,6 +24,8 @@ pub struct FlushReport {
     pub packs_failed: u64,
     /// Blobs left unpublished by this flush (still on local disk; the next flush retries).
     pub blobs_pending: u64,
+    /// Blobs currently quarantined (kept local, not published); see the configuration reference.
+    pub blobs_quarantined: u64,
     /// Human-readable reasons for `partial`, one per failed or skipped pack.
     pub warnings: Vec<String>,
 }
@@ -75,6 +77,16 @@ pub trait StorageBackend: Send + Sync + 'static {
     async fn flush(&self) -> Result<FlushReport, CacheError> {
         Ok(FlushReport::default())
     }
+
+    /// [`flush`](Self::flush) that must finish its own work by `cutoff` (absolute, so time spent
+    /// waiting for a lock counts). A backend that ignores it is still bounded by the caller's
+    /// timeout, but cannot wind down cleanly.
+    async fn flush_by(
+        &self,
+        _cutoff: Option<tokio::time::Instant>,
+    ) -> Result<FlushReport, CacheError> {
+        self.flush().await
+    }
 }
 
 /// Blanket impl so `Arc<T>` can be used wherever `T: StorageBackend`.
@@ -114,5 +126,12 @@ impl<T: StorageBackend> StorageBackend for Arc<T> {
 
     async fn flush(&self) -> Result<FlushReport, CacheError> {
         (**self).flush().await
+    }
+
+    async fn flush_by(
+        &self,
+        cutoff: Option<tokio::time::Instant>,
+    ) -> Result<FlushReport, CacheError> {
+        (**self).flush_by(cutoff).await
     }
 }

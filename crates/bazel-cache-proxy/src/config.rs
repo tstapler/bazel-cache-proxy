@@ -122,6 +122,19 @@ impl GhaConfig {
     }
 
     fn validate(&self, shutdown_timeout_secs: u64) -> Result<(), String> {
+        if self.max_packs < 2 {
+            return Err(format!(
+                "gha max_packs = {} must be at least 2 (one pack for blobs, one for action results)",
+                self.max_packs
+            ));
+        }
+        if shutdown_timeout_secs <= FLUSH_DEADLINE_MARGIN_SECS {
+            return Err(format!(
+                "shutdown_flush_timeout_secs = {shutdown_timeout_secs} is too short for the gha backend: \
+                 it must exceed {FLUSH_DEADLINE_MARGIN_SECS} (time kept for the final action-result pack \
+                 and the manifest after uploads stop); raise it, the default is 120"
+            ));
+        }
         let Some(d) = self.flush_deadline_secs else {
             return Ok(());
         };
@@ -350,6 +363,25 @@ type = "gha"
             layered.backend.validate(120).is_err(),
             "nested gha is checked"
         );
+    }
+
+    #[test]
+    fn a_gha_backend_needs_a_usable_shutdown_timeout_and_two_packs() {
+        let parse = |extra: &str, gha: &str| -> Config {
+            toml::from_str(&format!("{extra}[backend]\ntype = \"gha\"\n{gha}")).unwrap()
+        };
+        for secs in [0, 1, 30] {
+            let c = parse(&format!("shutdown_flush_timeout_secs = {secs}\n"), "");
+            let e = c.backend.validate(secs).unwrap_err();
+            assert!(
+                e.contains("too short") && e.contains("must exceed 30"),
+                "{e}"
+            );
+        }
+        let c = parse("shutdown_flush_timeout_secs = 31\n", "");
+        assert!(c.backend.validate(31).is_ok());
+        let c = parse("", "max_packs = 1\n");
+        assert!(c.backend.validate(120).unwrap_err().contains("at least 2"));
     }
 
     #[test]
