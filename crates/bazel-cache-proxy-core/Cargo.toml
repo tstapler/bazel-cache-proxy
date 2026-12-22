@@ -22,7 +22,6 @@ axum = { workspace = true }
 tonic = { workspace = true }
 prost = { workspace = true }
 tower = { workspace = true }
-tower-http = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
@@ -30,7 +29,6 @@ dashmap = { workspace = true }
 pin-project-lite = { workspace = true }
 async-compression = { workspace = true }
 metrics = { workspace = true }
-uuid = { workspace = true }
 
 [dev-dependencies]
 mockall = { workspace = true }

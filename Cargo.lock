@@ -357,9 +357,7 @@ dependencies = [
  "tonic",
  "tonic-build",
  "tower 0.5.3",
- "tower-http",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -3340,7 +3338,6 @@ dependencies = [
  "tower 0.5.3",
  "tower-layer",
  "tower-service",
- "tracing",
  "url",
 ]
 
