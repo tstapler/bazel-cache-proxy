@@ -22,7 +22,7 @@ ignored by the config loader; it is read separately. Validate with `validate-con
 | `max_pack_bytes` | `200 MiB` | Uncompressed size per pack (built into a scratch file under `<root>/.pack-tmp` and uploaded in blocks; not held in memory) |
 | `max_blob_bytes` | `0` (= `max_pack_bytes`) | Largest single blob to persist; one above `max_pack_bytes` gets a pack of its own (streamed through a scratch file; upload memory is about 4 x 32 MiB, independent of the blob size). Needs scratch disk under the cache root: about the blob's compressed size while building and uploading, and up to four downloaded packs (about 1 GiB of compressed pack size in flight, one pack minimum) on restore. An upload gives up after 30 minutes. Larger blobs are served locally but not persisted, and action results that reference them (including files inside an output directory's `Tree`) are not persisted either. Values above 2 GiB are rejected |
 | `max_packs` | `24` | When a manifest would list more packs, the whole cache is rewritten as fresh packs |
-| `flush_deadline_secs` | `240` | Longest one flush spends uploading packs. Packs not uploaded by then stay pending for the next flush and the response is a partial success (see [Partial flushes](#partial-flushes)). `0` = no limit. Keep it below `curl --max-time` and `shutdown_flush_timeout_secs` |
+| `flush_deadline_secs` | `240`, lowered to `shutdown_flush_timeout_secs - 30` | Longest one flush spends uploading CAS packs. Packs not uploaded by then stay pending for the next flush and the response is a partial success (see [Partial flushes](#partial-flushes)). An explicit value must be between 1 and `shutdown_flush_timeout_secs - 30` (the margin is for the visibility probes and the manifest publish): otherwise the config is rejected at startup and by `validate-config`, because a shutdown flush cut off mid-upload orphans packs. `0` (no limit) is rejected |
 | `upload` | `true` | Publish on flush. `BAZEL_CACHE_PROXY_UPLOAD` set to `false`, `0`, `no` or `off` forces `false` |
 
 Credentials: `ACTIONS_RESULTS_URL` and `ACTIONS_RUNTIME_TOKEN`. When absent the proxy logs a
@@ -38,9 +38,12 @@ A blob larger than `max_pack_bytes` is served locally but never persisted (a war
 
 ## Partial flushes
 
-A flush publishes as much as it can instead of failing outright. Blobs go out newest first, CAS
-blobs before action results (so a cut-off flush does not publish results whose outputs are
-missing). A pack that fails to build or upload is skipped; after three failures in a row, or
+A flush publishes as much as it can instead of failing outright. Blobs go out newest first. Action results
+travel in their own small pack, uploaded last and exempt from the deadline and failure-streak
+cut-offs; one `max_packs` slot is reserved for it, and it holds only results whose blobs are in
+the chain (just uploaded or published earlier), so a cut-off flush never publishes a result
+without its outputs. Held-back results and blobs left out for lack of room are offered again by
+the next flush. A pack that fails to build or upload is skipped; after three failures in a row, or
 once `flush_deadline_secs` is spent, the remaining packs are left for the next flush. When the
 cache to rewrite needs more than `max_packs` packs, the oldest packs are left out.
 
@@ -48,15 +51,15 @@ cache to rewrite needs more than `max_packs` packs, the oldest packs are left ou
 (blobs not published, still on local disk) and `warnings` (one reason per failed pack). If no
 pack at all could be published the answer is `503` (or `500` for a local I/O error) with the
 reason in the body and in the proxy log (`flush failed: ...`); use `curl --fail-with-body` to see
-it. A rewrite that only partly succeeds keeps the packs it would have replaced, and the next
+it. A blob whose own single-blob pack fails three uploads is quarantined: it stays in the local cache and is served, but is no longer published (logged as `quarantined`). A rewrite that only partly succeeds keeps the packs it would have replaced, and the next
 flush repeats the whole rewrite.
 
 ## Dangling action results
 
 A cached action result is served only if every blob it names (output files, stdout, stderr, the
 `Tree` of each output directory and the files inside it, when the tree is at most 1 MiB) is in the
-local store. Otherwise the lookup is a miss and the entry is deleted, so Bazel never sees an
+local store. Otherwise the lookup is a miss, so Bazel never sees an
 action-cache hit followed by a CAS 404 (which counts towards its remote-cache circuit breaker).
-This covers entries restored from packs whose blobs were evicted, and entries whose blobs the
+The entry is hidden, not deleted, and the verdict is reused for 5 seconds while the entry is unchanged (so a large `Tree` is not re-read per request); an output that arrives within that window becomes visible after it. The check does not promote the outputs in the local LRU. This covers entries restored from packs whose blobs were evicted, and entries whose blobs the
 local LRU evicted later. Only local files are consulted. Counted in `dangling_ac_dropped`
 ([stats](stats.md)).

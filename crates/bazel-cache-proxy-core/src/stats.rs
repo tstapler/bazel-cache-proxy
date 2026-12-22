@@ -99,11 +99,11 @@ pub struct StatsSnapshot {
     pub flush_packs_uploaded: u64,
     pub flush_blobs_uploaded: u64,
     pub flush_bytes_uploaded: u64,
-    /// Flushes that rewrote the whole cache instead of appending packs.
     /// Flushes that published only part of what was pending (see `FlushReport::partial`).
     pub flush_partial: u64,
-    /// Action results hidden and removed because an output blob is not in the local store.
+    /// Action results hidden (once per entry version) because an output blob is not in the local store.
     pub dangling_ac_dropped: u64,
+    /// Flushes that rewrote the whole cache instead of appending packs.
     pub compactions: u64,
     pub restore_ms: u64,
     pub restore_packs: u64,

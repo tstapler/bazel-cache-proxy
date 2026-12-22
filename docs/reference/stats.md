@@ -28,7 +28,7 @@ process lifetime and both protocols (HTTP and gRPC).
 | `flushes`, `flush_failures`, `flush_ms` | Number of flush calls (`POST /admin/flush` and the shutdown flush), failed ones, and total time. |
 | `flush_packs_uploaded`, `flush_blobs_uploaded`, `flush_bytes_uploaded` | Sum of the `FlushReport` fields over successful flushes. |
 | `flush_partial` | Flushes that published only part of what was pending (`partial` in the flush report); they are not counted in `flush_failures`. |
-| `dangling_ac_dropped` | Action results withheld (and deleted) because an output blob is not in the local store; a lookup that would have been an action-cache hit followed by a CAS 404. A large number after a degraded restore means the restored packs did not hold the outputs. |
+| `dangling_ac_dropped` | Action results withheld (once per entry version, not deleted) because an output blob is not in the local store; a lookup that would have been an action-cache hit followed by a CAS 404. A large number after a degraded restore means the restored packs did not hold the outputs. |
 | `compactions` | Flushes that rewrote the whole cache instead of appending packs (the "merged" case). |
 | `restore_ms`, `restore_packs`, `restore_blobs`, `restore_bytes` | The GHA backend's startup restore: time, packs applied, blobs unpacked, pack bytes. All zero on a cold start or a non-GHA backend. |
 | `restore_packs_dropped` | Packs discarded during restore because they held invalid entries; the next flush republishes. |

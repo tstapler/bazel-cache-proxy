@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 pub fn build_backend(
     cfg: &BackendConfig,
+    shutdown_timeout_secs: u64,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Arc<dyn StorageBackend>> + Send + '_>> {
     Box::pin(async move {
         match cfg {
@@ -37,7 +38,7 @@ pub fn build_backend(
                 let backend = GcsBackend::new(config).expect("failed to create GCS backend");
                 Arc::new(backend) as Arc<dyn StorageBackend>
             }
-            BackendConfig::Gha(c) => build_gha(c).await,
+            BackendConfig::Gha(c) => build_gha(c, shutdown_timeout_secs).await,
             BackendConfig::Sqlite(c) => {
                 use bazel_cache_proxy_sqlite::SqliteBackend;
                 let backend =
@@ -47,15 +48,18 @@ pub fn build_backend(
                 Arc::new(backend) as Arc<dyn StorageBackend>
             }
             BackendConfig::Layered(c) => {
-                let l1 = build_backend(&c.primary).await;
-                let l2 = build_backend(&c.fallback).await;
+                let l1 = build_backend(&c.primary, shutdown_timeout_secs).await;
+                let l2 = build_backend(&c.fallback, shutdown_timeout_secs).await;
                 Arc::new(LayeredBackend::new(l1, l2)) as Arc<dyn StorageBackend>
             }
         }
     })
 }
 
-async fn build_gha(c: &crate::config::GhaConfig) -> Arc<dyn StorageBackend> {
+async fn build_gha(
+    c: &crate::config::GhaConfig,
+    shutdown_timeout_secs: u64,
+) -> Arc<dyn StorageBackend> {
     use bazel_cache_proxy_disk::DiskBackend;
     use bazel_cache_proxy_gha::{GhaClient, GhaTransport, PackBackend, PackConfig};
 
@@ -78,7 +82,7 @@ async fn build_gha(c: &crate::config::GhaConfig) -> Arc<dyn StorageBackend> {
         max_blob_bytes: c.max_blob_bytes.as_u64(),
         max_packs: c.max_packs,
         upload,
-        flush_deadline: std::time::Duration::from_secs(c.flush_deadline_secs),
+        flush_deadline: std::time::Duration::from_secs(c.flush_deadline(shutdown_timeout_secs)),
         run_id: PackConfig::default_run_id(),
     };
     match GhaClient::from_env("bazel-cache-proxy/v1") {

@@ -98,7 +98,7 @@ async fn run() {
 
             let backend: Arc<dyn bazel_cache_proxy_core::StorageBackend> =
                 Arc::new(bazel_cache_proxy_core::stats::InstrumentedBackend::new(
-                    factory::build_backend(&cfg.backend).await,
+                    factory::build_backend(&cfg.backend, cfg.shutdown_flush_timeout_secs).await,
                 ));
 
             // Initialize Prometheus metrics recorder and get a handle for the scrape endpoint

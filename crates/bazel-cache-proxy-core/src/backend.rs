@@ -24,7 +24,7 @@ pub struct FlushReport {
     pub packs_failed: u64,
     /// Blobs left unpublished by this flush (still on local disk; the next flush retries).
     pub blobs_pending: u64,
-    /// Human-readable reasons for `partial`, newest-first publication order notwithstanding.
+    /// Human-readable reasons for `partial`, one per failed or skipped pack.
     pub warnings: Vec<String>,
 }
 

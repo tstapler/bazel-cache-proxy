@@ -29,7 +29,7 @@ in a final step:
   grace period, so a large upload may be cut off. The next run then restores the previous manifest and
   republishes, so nothing is corrupted.
 - If you stop the proxy yourself (`kill -TERM`), it flushes bounded by
-  `shutdown_flush_timeout_secs` (default 120) and exits 1 if that fails. The stats line is
+  `shutdown_flush_timeout_secs` (default 120; a gha `flush_deadline_secs` must leave 30 s of it) and exits 1 if that fails. The stats line is
   logged either way: `grep 'bazel-cache-proxy stats:' proxy.log`.
 - A flush that could publish only some packs still answers 200: check `partial`, `warnings` and `blobs_pending` ([partial flushes](../reference/configuration.md#partial-flushes)). `--fail-with-body` prints the reason when it answers 5xx.
 - Read the flush JSON: `skipped_reason` says why nothing was published, and `incomplete` flags a
