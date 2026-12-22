@@ -39,9 +39,11 @@ use crate::transport::{CacheTransport, RestoredEntry, SaveOutcome};
 
 const MANIFEST_SCHEMA: u32 = 1;
 const RESTORE_CONCURRENCY: usize = 4;
-/// A blob is held in memory about three times while its pack is built and uploaded, and the
-/// service uploads each entry as one block; stay well under what that can carry.
-const MAX_BLOB_BYTES_CAP: u64 = 512 << 20;
+/// Packs are built into and uploaded from a temp file in blocks, and restored the same way, so
+/// memory no longer scales with the blob; this bounds the temp disk and the upload time.
+const MAX_BLOB_BYTES_CAP: u64 = 2 << 30;
+/// Scratch directory under the cache root for packs being built or downloaded.
+const TMP_DIR: &str = ".pack-tmp";
 /// Waits before each visibility probe of a just-saved entry (the service can lag briefly).
 const VISIBILITY_BACKOFF_MS: [u64; 5] = [0, 100, 250, 500, 1000];
 /// Total time one flush may spend waiting for packs to become visible, so a service that has
@@ -61,7 +63,7 @@ pub struct PackConfig {
     /// Local disk cache directory.
     pub root: PathBuf,
     pub max_local_bytes: u64,
-    /// Uncompressed bytes per pack; each pack is held in memory while built and uploaded.
+    /// Uncompressed bytes per pack (built into a temp file, uploaded in blocks).
     pub max_pack_bytes: u64,
     /// Largest single blob that is persisted, as a pack of its own when it exceeds
     /// `max_pack_bytes`. 0 means `max_pack_bytes` (bigger blobs are never persisted).
@@ -96,7 +98,7 @@ impl PackConfig {
         }
         if self.max_blob_bytes > MAX_BLOB_BYTES_CAP {
             return Err(CacheError::Configuration(format!(
-                "max_blob_bytes must be at most {MAX_BLOB_BYTES_CAP} (512 MiB)"
+                "max_blob_bytes must be at most {MAX_BLOB_BYTES_CAP} (2 GiB)"
             )));
         }
         Ok(())
@@ -192,6 +194,8 @@ impl PackBackend {
         tokio::fs::create_dir_all(&cfg.root)
             .await
             .map_err(|e| CacheError::Io(e.to_string()))?;
+        // Leftovers of a crashed run.
+        let _ = tokio::fs::remove_dir_all(cfg.root.join(TMP_DIR)).await;
         if cfg.max_local_bytes / cfg.max_pack_bytes.max(1) > cfg.max_packs as u64 {
             warn!(
                 "max_local_bytes / max_pack_bytes exceeds max_packs: a full cache will be \
@@ -277,16 +281,6 @@ impl PackBackend {
             }
             Newest::Absent => return Ok(None),
         };
-        let results: Vec<_> = stream::iter(manifest.packs.iter().cloned())
-            .map(|pack| async move {
-                let fetched = transport.restore(&pack.key, &[]).await;
-                (pack, fetched)
-            })
-            // Ordered: packs are applied oldest first so a later AC rewrite wins.
-            .buffered(RESTORE_CONCURRENCY)
-            .collect()
-            .await;
-
         let mut r = Restored {
             packs: Vec::new(),
             orphaned: Vec::new(),
@@ -298,11 +292,20 @@ impl PackBackend {
             blobs: 0,
             bytes: 0,
         };
-        for (pack, fetched) in results {
+        // Downloads run ahead into temp files and are unpacked in manifest order as they
+        // arrive, so at most RESTORE_CONCURRENCY packs sit on disk and none sit in memory.
+        let mut fetches = stream::iter(manifest.packs.iter().cloned())
+            .map(|pack| async move {
+                let fetched = fetch_pack(transport, &cfg.root, &pack.key).await;
+                (pack, fetched)
+            })
+            // Ordered: packs are applied oldest first so a later AC rewrite wins.
+            .buffered(RESTORE_CONCURRENCY);
+        while let Some((pack, fetched)) = fetches.next().await {
             match fetched {
-                Ok(Some(e)) => {
+                Ok(Some(tmp)) => {
                     let root = cfg.root.clone();
-                    let n = tokio::task::spawn_blocking(move || unpack(&root, &e.data))
+                    let n = tokio::task::spawn_blocking(move || unpack_file(&root, tmp.path()))
                         .await
                         .map_err(|e| CacheError::Internal(e.to_string()))?;
                     match n {
@@ -403,15 +406,16 @@ struct UnpackStats {
 
 /// Unpacks a pack into `root`. Only `ac/<hash>` and `cas/<hash>` regular files are accepted
 /// (no path from the archive is ever joined verbatim) and CAS content must match its name.
-fn unpack(root: &Path, data: &[u8]) -> std::io::Result<UnpackStats> {
-    unpack_skipping(root, data, &HashSet::new())
+fn unpack_file(root: &Path, file: &Path) -> std::io::Result<UnpackStats> {
+    let f = std::fs::File::open(file)?;
+    unpack_skipping(root, std::io::BufReader::new(f), &HashSet::new())
 }
 
 /// Like [`unpack`], but leaves local `ac/<hash>` files named in `keep_local_ac` untouched
 /// (a value written by this run is newer than the one in a concurrently published pack).
-fn unpack_skipping(
+fn unpack_skipping<R: Read>(
     root: &Path,
-    data: &[u8],
+    data: R,
     keep_local_ac: &HashSet<String>,
 ) -> std::io::Result<UnpackStats> {
     let decoder = zstd::stream::read::Decoder::new(data)?;
@@ -435,41 +439,112 @@ fn unpack_skipping(
         if kind == EntryKind::AC && keep_local_ac.contains(&hash) {
             continue;
         }
-        let mut content = Vec::new();
-        entry.read_to_end(&mut content)?;
-        if kind == EntryKind::CAS && format!("{:x}", Sha256::digest(&content)) != hash {
-            stats.rejected += 1;
-            continue;
-        }
         let dir = root.join(kind.path_segment());
         std::fs::create_dir_all(&dir)?;
         let tmp = dir.join(format!("{hash}.tmp"));
-        std::fs::write(&tmp, &content)?;
+        // Streamed through a fixed buffer: an entry can be a gigabyte.
+        let digest = match copy_hashed(&mut entry, &tmp) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        if kind == EntryKind::CAS && format!("{digest:x}") != hash {
+            let _ = std::fs::remove_file(&tmp);
+            stats.rejected += 1;
+            continue;
+        }
         std::fs::rename(&tmp, dir.join(&hash))?;
         stats.written.push((kind, hash));
     }
     Ok(stats)
 }
 
-/// Builds one pack from `blobs`; returns (bytes, number of blobs actually packed).
-fn build_pack(root: &Path, blobs: &[(EntryKind, String)]) -> std::io::Result<(Vec<u8>, u64)> {
-    let encoder = zstd::stream::write::Encoder::new(Vec::new(), 3)?;
+/// Copies `src` to `dest` through a fixed buffer, returning the SHA-256 of what was copied.
+fn copy_hashed(src: &mut impl Read, dest: &Path) -> std::io::Result<sha2::digest::Output<Sha256>> {
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(std::fs::File::create(dest)?);
+    let (mut hasher, mut buf) = (Sha256::new(), vec![0u8; 64 << 10]);
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n])?;
+    }
+    out.flush()?;
+    Ok(hasher.finalize())
+}
+
+/// A scratch file under the cache root that is removed when dropped.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn new(root: &Path) -> std::io::Result<Self> {
+        let dir = root.join(TMP_DIR);
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(
+            dir.join(format!("{}.tmp", uuid::Uuid::new_v4().simple())),
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Downloads pack `key` into a scratch file; `None` when the service no longer has it.
+async fn fetch_pack(
+    transport: &dyn CacheTransport,
+    root: &Path,
+    key: &str,
+) -> Result<Option<TempFile>, CacheError> {
+    let tmp = TempFile::new(root).map_err(|e| CacheError::Io(e.to_string()))?;
+    Ok(transport
+        .restore_to_file(key, &[], tmp.path())
+        .await?
+        .map(|_| tmp))
+}
+
+/// Builds one pack from `blobs` into the file `out`, streaming each blob through tar and zstd so
+/// memory stays constant; returns (compressed bytes, number of blobs actually packed).
+fn build_pack(
+    root: &Path,
+    blobs: &[(EntryKind, String)],
+    out: &Path,
+) -> std::io::Result<(u64, u64)> {
+    use std::io::Write;
+    let sink = std::io::BufWriter::new(std::fs::File::create(out)?);
+    let encoder = zstd::stream::write::Encoder::new(sink, 3)?;
     let mut builder = tar::Builder::new(encoder);
     let mut packed = 0;
     for (kind, hash) in blobs {
         let path = root.join(kind.path_segment()).join(hash);
-        let Ok(content) = std::fs::read(&path) else {
+        let Ok(file) = std::fs::File::open(&path) else {
             continue;
         }; // evicted since listing
         let mut header = tar::Header::new_gnu();
-        header.set_size(content.len() as u64);
+        header.set_size(file.metadata()?.len());
         header.set_mode(0o644);
         header.set_mtime(0);
-        builder.append_data(&mut header, format!("{kind}/{hash}"), content.as_slice())?;
+        builder.append_data(
+            &mut header,
+            format!("{kind}/{hash}"),
+            std::io::BufReader::new(file),
+        )?;
         packed += 1;
     }
-    let bytes = builder.into_inner()?.finish()?;
-    Ok((bytes, packed))
+    let mut sink = builder.into_inner()?.finish()?;
+    sink.flush()?;
+    Ok((std::fs::metadata(out)?.len(), packed))
 }
 
 /// Splits `blobs` into packs of at most `max_pack` bytes. A blob bigger than that but within
@@ -939,8 +1014,8 @@ impl PackBackend {
     ) -> HashSet<String> {
         let mut absorbed = HashSet::new();
         for p in foreign {
-            let data = match self.transport.restore(&p.key, &[]).await {
-                Ok(Some(e)) => e.data,
+            let tmp = match fetch_pack(self.transport.as_ref(), &self.cfg.root, &p.key).await {
+                Ok(Some(t)) => t,
                 other => {
                     warn!(pack = %p.key, "cannot absorb pack into the rewrite ({}); keeping it listed",
                         other.err().map_or("gone".into(), |e| e.to_string()));
@@ -948,10 +1023,13 @@ impl PackBackend {
                 }
             };
             let (root, skip) = (self.cfg.root.clone(), keep_local_ac.clone());
-            let done = tokio::task::spawn_blocking(move || unpack_skipping(&root, &data, &skip))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.map_err(|e| e.to_string()));
+            let done = tokio::task::spawn_blocking(move || {
+                let f = std::fs::File::open(tmp.path())?;
+                unpack_skipping(&root, std::io::BufReader::new(f), &skip)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
             match done {
                 Ok(_) => {
                     absorbed.insert(p.key.clone());
@@ -1011,17 +1089,21 @@ impl PackBackend {
                 "{}-pack-{}-f{seq}{tag}-{i}",
                 self.cfg.prefix, self.cfg.run_id
             );
-            let (r, listed) = (self.cfg.root.clone(), chunk.clone());
-            let (bytes, blobs) = tokio::task::spawn_blocking(move || build_pack(&r, &listed))
+            let tmp = TempFile::new(&self.cfg.root).map_err(|e| CacheError::Io(e.to_string()))?;
+            let (r, listed, out) = (
+                self.cfg.root.clone(),
+                chunk.clone(),
+                tmp.path().to_path_buf(),
+            );
+            let (len, blobs) = tokio::task::spawn_blocking(move || build_pack(&r, &listed, &out))
                 .await
                 .map_err(|e| CacheError::Internal(e.to_string()))?
                 .map_err(|e| CacheError::Io(e.to_string()))?;
             if blobs == 0 {
                 continue; // every blob was evicted locally since it was written
             }
-            let len = bytes.len() as u64;
             // Keys are unique per process and flush; a collision would silently drop data.
-            if self.transport.save(&key, bytes).await? == SaveOutcome::AlreadyExists {
+            if self.transport.save_file(&key, tmp.path()).await? == SaveOutcome::AlreadyExists {
                 return Err(CacheError::Internal(format!(
                     "pack key {key} already exists"
                 )));
@@ -1706,12 +1788,57 @@ mod tests {
             ("cas/short", b"x"),
             (&format!("ac/{bad_name}"), b"action result"),
         ]);
-        let stats = unpack(dir.path(), &pack).unwrap();
+        let stats = unpack_skipping(dir.path(), pack.as_slice(), &HashSet::new()).unwrap();
         assert_eq!((stats.written.len(), stats.rejected), (2, 3));
         assert!(dir.path().join("CAS").join(&good).exists());
         assert!(!dir.path().join("CAS").join(&bad_name).exists());
         assert!(dir.path().join("AC").join(&bad_name).exists());
         assert!(!dir.path().join("etc").exists());
+    }
+
+    #[tokio::test]
+    async fn the_scratch_dir_is_empty_after_flushing_and_after_restoring() {
+        let t = Arc::new(FakeTransport::default());
+        let (d1, d2) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let a = PackBackend::open(cfg(&d1, "1-1"), t.clone()).await.unwrap();
+        put(&a, EntryKind::CAS, b"scratch").await;
+        a.flush().await.unwrap();
+        let _b = PackBackend::open(cfg(&d2, "2-1"), t.clone()).await.unwrap();
+        for d in [&d1, &d2] {
+            let n = std::fs::read_dir(d.path().join(TMP_DIR)).map_or(0, |r| r.count());
+            assert_eq!(n, 0, "leftover scratch files in {:?}", d.path());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crashed_runs_scratch_files_are_removed_on_open() {
+        let d = TempDir::new().unwrap();
+        let scratch = d.path().join(TMP_DIR);
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("stale.tmp"), b"x").unwrap();
+        PackBackend::open(cfg(&d, "1-1"), Arc::new(FakeTransport::default()))
+            .await
+            .unwrap();
+        assert!(!scratch.join("stale.tmp").exists());
+    }
+
+    #[test]
+    fn a_pack_streams_through_files_and_a_two_gib_blob_limit_is_accepted() {
+        let d = TempDir::new().unwrap();
+        let body = noise(3 << 20);
+        let hash = format!("{:x}", Sha256::digest(&body));
+        std::fs::create_dir_all(d.path().join("CAS")).unwrap();
+        std::fs::write(d.path().join("CAS").join(&hash), &body).unwrap();
+        let out = d.path().join("pack");
+        let (len, n) = build_pack(d.path(), &[(EntryKind::CAS, hash.clone())], &out).unwrap();
+        assert_eq!((n, len), (1, std::fs::metadata(&out).unwrap().len()));
+        let dest = TempDir::new().unwrap();
+        unpack_file(dest.path(), &out).unwrap();
+        assert_eq!(
+            std::fs::read(dest.path().join("CAS").join(&hash)).unwrap(),
+            body
+        );
+        assert_eq!(MAX_BLOB_BYTES_CAP, 2 << 30);
     }
 
     #[tokio::test]
