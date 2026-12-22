@@ -16,7 +16,7 @@ cold_unpublished() {
 }
 # A restore of whatever the service holds now, then a build that must stay correct.
 restore_and_build() { # label
-  proxy_start r 19190 "${PACKS[@]}"
+  RUN_ID=90 UPLOAD=false proxy_start r 19190 "${PACKS[@]}" # read-only: must not publish for the proxy under test
   bazel_run "$1" r
   assert_build_ok "$1"
   assert_eq "$(pstat r '.cas_get.miss')" 0 "$1: CAS misses (no result published without its outputs)"

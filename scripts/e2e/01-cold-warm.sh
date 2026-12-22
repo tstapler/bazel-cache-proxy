@@ -50,4 +50,8 @@ proxy_start c 19090 "${PACKS[@]}"
 restore_check c
 bazel_run warm_minimal c --remote_download_minimal
 warm_check warm_minimal c
-assert_eq "$(fake_count -manifest-)" 1 "read-only restores published nothing new (manifests)"
+creates=$(fake_counter create)
+proxy_stop c # a shutdown flush would publish here
+assert_eq "$(fake_count -manifest-)" 1 "manifests after the warm runs and their shutdown flushes"
+assert_eq "$(fake_count -pack-)" "$packs" "packs after the warm runs and their shutdown flushes"
+assert_eq "$(fake_counter create)" "$creates" "CreateCacheEntry calls during the shutdown flush"

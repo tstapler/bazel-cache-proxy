@@ -124,7 +124,7 @@ jobs:
           PROXY_BIN: bin/bazel-cache-proxy
           E2E_ROOT: ${{ runner.temp }}/e2e
           PHASE: ${{ matrix.phase }}
-          PREFIX: exp-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          PREFIX: exp-e2e-${{ github.run_id }}
         run: scripts/e2e/real-gha.sh "$PHASE" "$PREFIX"
 
   cleanup:
@@ -140,7 +140,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PREFIX: exp-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          PREFIX: exp-e2e-${{ github.run_id }}
         run: |
           gh cache list --key "$PREFIX" --limit 100 --json key --jq '.[].key' \
             | xargs -r -n1 gh cache delete

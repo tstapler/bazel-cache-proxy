@@ -17,6 +17,7 @@ for _ in $(seq 300); do
   sleep 0.1
 done
 assert_ge "$(pstat a '.cas_puts')" 100 "blobs written before SIGTERM"
+[[ ! -e $work/rc-midbuild ]] || fail "the build finished before SIGTERM; the scenario did not interrupt it"
 proxy_stop a
 wait "$bz" || true
 BZ_RC=$(cat "$work/rc-midbuild")
@@ -47,6 +48,8 @@ fake_faults '{"latency_ms":15000}'
 proxy_stop d
 assert_le "$STOP_SECS" 45 "seconds from SIGTERM to exit with a stalled service (timeout 35)"
 assert_ge "$STOP_SECS" 5 "the proxy really waited on the stalled service"
+grep -q "flush on shutdown failed" "$work/proxy-d.log" || fail "the stalled shutdown flush was not reported as failed"
+pass "stalled shutdown flush reported as failed"
 fake_faults '{}'
 log "published after the stalled shutdown: $(fake_keys | tr '\n' ' ')"
 RUN_ID=5 proxy_start e 19090 "${PACKS[@]}"

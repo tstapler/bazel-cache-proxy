@@ -37,21 +37,27 @@ fail() {
 pass() { PASSED=$((PASSED + 1)); log "ok: $*"; }
 
 assert_eq() { [[ "$1" == "$2" ]] || fail "$3: expected '$2', got '$1'"; pass "$3 = $1"; }
-assert_ge() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a>=b)}' || fail "$3: expected >= $2, got $1"; pass "$3 = $1 (>= $2)"; }
-assert_le() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<=b)}' || fail "$3: expected <= $2, got $1"; pass "$3 = $1 (<= $2)"; }
+isnum() { [[ $1 =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || fail "$2: not a number: '$1'"; }
+assert_ge() { isnum "$1" "$3"; awk -v a="$1" -v b="$2" 'BEGIN{exit !(a>=b)}' || fail "$3: expected >= $2, got $1"; pass "$3 = $1 (>= $2)"; }
+assert_le() { isnum "$1" "$3"; awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<=b)}' || fail "$3: expected <= $2, got $1"; pass "$3 = $1 (<= $2)"; }
 
 # Scenarios that rely on fixes in PR #21 skip (exit 0) unless E2E_PR21=1.
 needs_pr21() {
   if [[ ${E2E_PR21:-0} != 1 ]]; then
     echo "SKIP [$SCENARIO]: needs the dangling-AC and flush-degrade fixes (PR #21); set E2E_PR21=1" >&2
+    echo "::warning::$SCENARIO skipped: needs PR #21 (set E2E_PR21=1 / repository variable E2E_PR21)"
+    echo "- $SCENARIO: SKIPPED (needs PR #21)" >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
     exit 0
   fi
 }
 
 cleanup() {
   local code=$?
-  for name in "${!PROXY_PID[@]}"; do kill "${PROXY_PID[$name]}" 2>/dev/null || true; done
-  [[ -n $FAKE_PID ]] && kill "$FAKE_PID" 2>/dev/null || true
+  # Stop proxies and wait: a shutdown flush that outlives the script would publish into the next
+  # scenario's fake service on the same port. The fake goes last.
+  for name in "${!PROXY_PID[@]}"; do kill -KILL "${PROXY_PID[$name]}" 2>/dev/null || true; done
+  for name in "${!PROXY_PID[@]}"; do wait "${PROXY_PID[$name]}" 2>/dev/null || true; done
+  if [[ -n $FAKE_PID ]]; then kill "$FAKE_PID" 2>/dev/null || true; wait "$FAKE_PID" 2>/dev/null || true; fi
   # Bazel servers started with a per-run output base would otherwise outlive the script.
   for ob in "$work"/ob-*; do
     [[ -d $ob ]] && (cd "$ws" 2>/dev/null && "$BAZEL" --nohome_rc --output_base="$ob" shutdown >/dev/null 2>&1) || true
@@ -79,6 +85,9 @@ e2e_init() {
 }
 
 fake_start() {
+  if (exec 3<>"/dev/tcp/${FAKE_ADDR%:*}/${FAKE_ADDR#*:}") 2>/dev/null; then
+    fail "something already listens on $FAKE_ADDR (a leftover fake-gha?)"
+  fi
   "$FAKE_BIN" --listen "$FAKE_ADDR" --dir "$work/fake" >"$work/fake.log" 2>&1 9>&- &
   FAKE_PID=$!
   wait_http "http://$FAKE_ADDR/_fake/counters" "fake-gha" 50
@@ -103,6 +112,7 @@ proxy_start() {
   local name=$1 port=$2; shift 2
   local grpc=$((port + 1)) dir=$work/store-$name
   [[ ${KEEP_STORE:-0} == 1 ]] || rm -rf "$dir"
+  if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then fail "port $port is already in use"; fi
   {
     echo "http_addr = \"127.0.0.1:$port\""
     echo "grpc_addr = \"127.0.0.1:$grpc\""
@@ -249,13 +259,17 @@ build_chain() {
 PRUNER_REPO=tstapler/stapler-squad
 PRUNER_LEGACY_SHA=1048efa1b8af3fed7283ead44d701ac58c8f2ea9   # before the pack/manifest chain rule
 PRUNER_CURRENT_SHA=521ae7613a2caaf1420fd978b793e7ef72e3b856  # with the chain rule (#2172)
-fetch_pruner() { # sha -> prints the path
-  local dest=$E2E_ROOT/pruner-$1.py
-  if [[ ! -s $dest ]]; then
-    curl -fsSL --retry 3 -o "$dest" "https://raw.githubusercontent.com/$PRUNER_REPO/$1/tools/ci/prune-actions-caches.py" \
-      || { echo "SKIP [$SCENARIO]: cannot download the pruner at $1" >&2; [[ ${E2E_REQUIRE_PRUNER:-0} == 1 ]] && exit 1; exit 0; }
-  fi
-  echo "$dest"
+fetch_pruner() { # sha: sets PRUNER_PATH; fails when the download does
+  PRUNER_PATH=$E2E_ROOT/pruner-$1.py
+  [[ -s $PRUNER_PATH ]] && return 0
+  curl -fsSL --retry 3 -o "$PRUNER_PATH.tmp" "https://raw.githubusercontent.com/$PRUNER_REPO/$1/tools/ci/prune-actions-caches.py" \
+    && mv "$PRUNER_PATH.tmp" "$PRUNER_PATH"
+}
+require_pruner() { # sha
+  fetch_pruner "$1" && return 0
+  echo "::warning::cannot download the pruner at $1"
+  [[ ${E2E_REQUIRE_PRUNER:-0} == 1 ]] && fail "cannot download the pruner at $1"
+  echo "SKIP [$SCENARIO]: cannot download the pruner at $1" >&2; exit 0
 }
 install_gh_shim() {
   mkdir -p "$work/bin"

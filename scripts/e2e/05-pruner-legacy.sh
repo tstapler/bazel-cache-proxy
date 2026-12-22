@@ -7,7 +7,7 @@
 . "$(dirname "$0")/lib.sh"
 e2e_init 05-pruner-legacy
 PACKS=('max_pack_bytes = "1 MiB"')
-pruner=$(fetch_pruner "$PRUNER_LEGACY_SHA")
+require_pruner "$PRUNER_LEGACY_SHA"; pruner=$PRUNER_PATH
 install_gh_shim
 build_chain
 
