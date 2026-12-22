@@ -189,7 +189,12 @@ impl ByteStream for ByteStreamService {
         self.backend
             .put(EntryKind::CAS, &parsed.hash, parsed.size, Box::new(reader))
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(|e| match e {
+                crate::error::CacheError::TooLarge { .. } => {
+                    Status::resource_exhausted(e.to_string())
+                }
+                e => Status::internal(e.to_string()),
+            })?;
 
         // Wait for feeder to complete (it may still be running if backend consumed faster)
         let _ = feed_handle.await;

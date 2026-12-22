@@ -18,7 +18,7 @@ ignored by the config loader; it is read separately. Validate with `validate-con
 |---|---|---|
 | `prefix` | `bazel` | Key prefix. Include OS/arch/workflow so unrelated caches stay apart |
 | `root` | `$RUNNER_TEMP/bazel-cache-proxy` | Local working cache |
-| `max_local_bytes` | `4 GiB` | LRU bound for the local cache |
+| `max_local_bytes` | `4 GiB` | LRU bound for the local cache. A single blob larger than this is rejected without evicting anything (HTTP 413, gRPC `RESOURCE_EXHAUSTED`; Bazel counts it as a failed upload of that blob only and it is not published). A blob that fits only after eviction removes the fewest entries needed, oldest first |
 | `max_pack_bytes` | `200 MiB` | Uncompressed size per pack (built into a scratch file under `<root>/.pack-tmp` and uploaded in blocks; not held in memory) |
 | `max_blob_bytes` | `0` (= `max_pack_bytes`) | Largest single blob to persist; one above `max_pack_bytes` gets a pack of its own (streamed through a scratch file; upload memory is about 4 x 32 MiB, independent of the blob size). Needs scratch disk under the cache root: about the blob's compressed size while building and uploading, and up to four downloaded packs (about 1 GiB of compressed pack size in flight, one pack minimum) on restore. An upload gives up after 30 minutes. Larger blobs are served locally but not persisted, and action results that reference them (including files inside an output directory's `Tree`) are not persisted either. Values above 2 GiB are rejected |
 | `max_packs` | `24` | When a manifest would list more packs, the whole cache is rewritten as fresh packs. At least 2 (one pack for blobs, one reserved for action results); smaller values are rejected. A rewrite that produces no packs never replaces the published chain |

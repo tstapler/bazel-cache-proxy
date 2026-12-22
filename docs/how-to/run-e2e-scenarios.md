@@ -41,7 +41,7 @@ circuit breaker `failure` with threshold 10 over 60 s, `--remote_download_toplev
 | `06-shutdown-flush` | SIGTERM while Bazel is building: Bazel still passes, the proxy exits within `shutdown_flush_timeout_secs`, the shutdown flush leaves a manifest a new run restores with no dropped packs; with a service stalled for 15 s per request the proxy gives up at the 35 s timeout and nothing inconsistent is left.  |
 | `07-pr-readonly` | `upload = false` and `BAZEL_CACHE_PROXY_UPLOAD=false` runs get every unchanged action from main's chain (222 hits, only the 11 salted actions run), `/admin/flush` reports `skipped_reason`, and the service sees no `CreateCacheEntry` call and no new key.  |
 | `08-eviction-pressure` | `max_local_bytes` just below the working set: builds stay correct (with `--experimental_remote_cache_eviction_retries=5`, the documented mitigation), the cache keeps serving, and after 600 MiB of churn the store stays within 6% of its limit and above 60% of it, so accounting neither undercounts nor overcounts. The proxy exposes no tracked-size counter; accounting is checked against `du`.  |
-| `09-oversized-blob` | KNOWN FAILURE ([#23](https://github.com/tstapler/bazel-cache-proxy/issues/23)): a blob larger than `max_local_bytes` must not evict every other entry. Passes as an expected failure now; fails once fixed so that `KNOWN_FAILURE` gets removed. |
+| `09-oversized-blob` | A blob larger than `max_local_bytes` is rejected with 413 and evicts nothing: the ten small blobs written before it are still served, and a blob that fits is still accepted ([#23](https://github.com/tstapler/bazel-cache-proxy/issues/23)). |
 
 ## CI
 
@@ -54,7 +54,6 @@ afterwards. Most scenarios append their headline numbers to the job summary;.
 
 ## Known limits found while writing these
 
-- A blob larger than `max_local_bytes` evicts the whole local store ([#23](https://github.com/tstapler/bazel-cache-proxy/issues/23), scenario 09).
 - Two flushes at the same instant cannot see each other, so only one run's work
   survives (04b asserts consistency, not survival). Runs that finish apart merge.
 - A manifest create declined by quota answers HTTP 500 with

@@ -2418,6 +2418,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_blob_over_the_local_limit_is_rejected_and_the_rest_still_publishes() {
+        let t = Arc::new(FakeTransport::default());
+        let d = TempDir::new().unwrap();
+        let mut c = cfg(&d, "1-1");
+        c.max_local_bytes = 1000;
+        let b = PackBackend::open(c, t.clone()).await.unwrap();
+        let small = put(&b, EntryKind::CAS, &[1u8; 100]).await;
+        let big = vec![2u8; 2000];
+        let big_hash = format!("{:x}", Sha256::digest(&big));
+        let r = b
+            .put(
+                EntryKind::CAS,
+                &big_hash,
+                big.len() as i64,
+                Box::new(std::io::Cursor::new(big)),
+            )
+            .await;
+        assert!(matches!(r, Err(CacheError::TooLarge { .. })), "{r:?}");
+        assert!(read(&b, EntryKind::CAS, &small).await.is_some());
+        assert!(read(&b, EntryKind::CAS, &big_hash).await.is_none());
+        let report = b.flush().await.unwrap();
+        assert!(!report.partial);
+        assert!(t.count() > 0, "the surviving blob was not published");
+    }
+
+    #[tokio::test]
     async fn upload_disabled_never_saves() {
         let t = Arc::new(FakeTransport::default());
         let d = TempDir::new().unwrap();

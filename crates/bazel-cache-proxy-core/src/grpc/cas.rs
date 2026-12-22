@@ -28,6 +28,7 @@ const OK: i32 = 0;
 const NOT_FOUND: i32 = 5;
 const INVALID_ARGUMENT: i32 = 3;
 const INTERNAL: i32 = 13;
+const RESOURCE_EXHAUSTED: i32 = 8;
 
 pub struct CasService {
     backend: Arc<dyn StorageBackend>,
@@ -207,6 +208,9 @@ async fn update_one(
         .await
     {
         Ok(()) => update_status(Some(digest), OK, ""),
+        Err(e @ CacheError::TooLarge { .. }) => {
+            update_status(Some(digest), RESOURCE_EXHAUSTED, e.to_string())
+        }
         Err(e) => update_status(Some(digest), INTERNAL, e.to_string()),
     }
 }

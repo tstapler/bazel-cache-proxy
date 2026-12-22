@@ -105,6 +105,11 @@ pub async fn put_cache(
             format!("size mismatch: expected {expected}, got {actual}"),
         )
             .into_response(),
+        // Never retriable: the same blob will not fit next time either. Bazel counts it as a
+        // failed upload of this blob only.
+        Err(e @ CacheError::TooLarge { .. }) => {
+            (StatusCode::PAYLOAD_TOO_LARGE, e.to_string()).into_response()
+        }
         Err(CacheError::BackendUnavailable(msg)) => {
             (StatusCode::SERVICE_UNAVAILABLE, msg).into_response()
         }
@@ -468,5 +473,48 @@ mod tests {
         assert!(String::from_utf8_lossy(&body).contains("quota"));
         let (status, _) = post_flush(FlushStub(Err(CacheError::Io("disk".into())))).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// Rejects every put as too large.
+    struct TooLargeStub;
+
+    #[async_trait]
+    impl StorageBackend for TooLargeStub {
+        async fn contains(&self, _: EntryKind, _: &str, _: i64) -> Result<Option<i64>, CacheError> {
+            Ok(None)
+        }
+        async fn get(
+            &self,
+            _: EntryKind,
+            _: &str,
+            _: i64,
+        ) -> Result<Option<Box<dyn tokio::io::AsyncRead + Send + Unpin>>, CacheError> {
+            Ok(None)
+        }
+        async fn put(
+            &self,
+            _: EntryKind,
+            _: &str,
+            _: i64,
+            _: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+        ) -> Result<(), CacheError> {
+            Err(CacheError::TooLarge { size: 9, max: 5 })
+        }
+        async fn delete(&self, _: EntryKind, _: &str) -> Result<(), CacheError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blob_too_large_for_the_store_is_413_not_a_retriable_error() {
+        let app = build_router(Arc::new(TooLargeStub), None);
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/cache/cas/{}", "a".repeat(64)))
+            .header(header::CONTENT_LENGTH, "9")
+            .body(Body::from("123456789"))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

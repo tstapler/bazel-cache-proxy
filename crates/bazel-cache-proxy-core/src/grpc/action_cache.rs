@@ -98,6 +98,7 @@ pub fn cache_error_to_status(e: CacheError) -> Status {
     match e {
         CacheError::NotFound => Status::not_found("not found"),
         CacheError::BackendUnavailable(msg) => Status::unavailable(msg),
+        CacheError::TooLarge { .. } => Status::resource_exhausted(e.to_string()),
         CacheError::HashMismatch { .. }
         | CacheError::InvalidDigest(_)
         | CacheError::InvalidArgument(_) => Status::invalid_argument(e.to_string()),
@@ -287,5 +288,11 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), Code::NotFound);
+    }
+
+    #[test]
+    fn a_blob_too_large_for_the_store_is_resource_exhausted() {
+        let s = cache_error_to_status(CacheError::TooLarge { size: 9, max: 5 });
+        assert_eq!(s.code(), Code::ResourceExhausted);
     }
 }

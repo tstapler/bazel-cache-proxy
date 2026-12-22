@@ -4,48 +4,71 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex;
 
-/// Evict LRU entries until `current_size + needed <= max_size`.
+/// Make room for `needed` bytes stored under `key`, evicting the fewest entries, oldest first.
 ///
-/// `credit` is `(key, bytes)` of an entry the caller is about to replace: its bytes are freed by
-/// the replacement and so need no room, unless eviction removes that very entry first.
-/// Each victim is popped and unlinked under the LRU lock so a concurrent put or delete never
-/// observes the file and its entry out of step.
+/// All accounting happens under the LRU lock, which every other mutation of `current_size` also
+/// holds. An existing entry under `key` is credited (its bytes are freed by the replacement) and
+/// is never itself a victim. If the blob cannot fit even with every other entry gone, nothing is
+/// evicted and `CacheError::TooLarge` is returned. `max_size == 0` means unbounded.
 pub async fn evict_to_fit(
     lru: &Mutex<LruCache<String, u64>>,
     current_size: &AtomicU64,
     max_size: u64,
     needed: u64,
-    credit: (&str, u64),
+    key: &str,
     root: &Path,
 ) -> Result<(), CacheError> {
-    let mut credit_bytes = credit.1;
-    loop {
-        let current = current_size.load(Ordering::Relaxed);
-        if max_size == 0 || current + needed.saturating_sub(credit_bytes) <= max_size {
+    if max_size == 0 {
+        return Ok(());
+    }
+    if needed > max_size {
+        return Err(CacheError::TooLarge {
+            size: needed,
+            max: max_size,
+        });
+    }
+    let mut lru = lru.lock().await;
+    let replaced = lru.peek(key).copied().unwrap_or(0);
+    let projected = current_size
+        .load(Ordering::Relaxed)
+        .saturating_sub(replaced)
+        .saturating_add(needed);
+    let mut to_free = projected.saturating_sub(max_size);
+    if to_free == 0 {
+        return Ok(());
+    }
+    // Plan first: an unsatisfiable request must leave the store untouched.
+    let mut victims = Vec::new();
+    for (k, size) in lru.iter().rev() {
+        if k == key {
+            continue;
+        }
+        victims.push(k.clone());
+        to_free = to_free.saturating_sub(*size);
+        if to_free == 0 {
             break;
         }
-        let mut lru = lru.lock().await;
-        let Some((key, size)) = lru.pop_lru() else {
-            break; // nothing left to evict
-        };
-        let path = root.join(key.replace('/', std::path::MAIN_SEPARATOR_STR));
+    }
+    if to_free > 0 {
+        return Err(CacheError::TooLarge {
+            size: needed,
+            max: max_size,
+        });
+    }
+    for victim in victims {
+        let path = root.join(victim.replace('/', std::path::MAIN_SEPARATOR_STR));
         match std::fs::remove_file(&path) {
-            Ok(()) => {
-                sub_saturating(current_size, size);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Already gone: still release the accounting.
-                sub_saturating(current_size, size);
-            }
+            Ok(()) => {}
+            // Already gone: still release the accounting.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                // The file is still on disk, so keep it tracked and stop rather than spin.
+                // The file is still on disk, so it stays tracked and the put fails.
                 tracing::warn!("eviction: failed to remove {path:?}: {e}");
-                lru.push(key, size);
-                break;
+                return Err(CacheError::Io(format!("eviction failed: {e}")));
             }
         }
-        if key == credit.0 {
-            credit_bytes = 0;
+        if let Some(size) = lru.pop(&victim) {
+            sub_saturating(current_size, size);
         }
     }
     Ok(())

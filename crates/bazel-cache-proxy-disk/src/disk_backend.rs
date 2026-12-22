@@ -188,15 +188,12 @@ impl StorageBackend for DiskBackend {
 
         // Replacing an entry frees its old bytes, so only the growth needs room.
         let key = Self::lru_key(kind, hash);
-        let replaced = self.lru.lock().await.peek(&key).copied().unwrap_or(0);
-
-        // Evict if needed
         evict_to_fit(
             &self.lru,
             &self.current_size,
             self.max_size,
             needed,
-            (&key, replaced),
+            &key,
             &self.root,
         )
         .await?;
@@ -213,6 +210,7 @@ impl StorageBackend for DiskBackend {
         let mut hashing_writer = HashingWriter::new(writer);
 
         let mut buf = vec![0u8; 65536];
+        let mut streamed = 0u64;
         loop {
             let n = data
                 .read(&mut buf)
@@ -220,6 +218,14 @@ impl StorageBackend for DiskBackend {
                 .map_err(|e| CacheError::Io(e.to_string()))?;
             if n == 0 {
                 break;
+            }
+            // Covers an unknown or understated size: stop before the stream fills the disk.
+            streamed += n as u64;
+            if self.max_size > 0 && streamed > self.max_size {
+                return Err(CacheError::TooLarge {
+                    size: streamed,
+                    max: self.max_size,
+                });
             }
             hashing_writer
                 .write_all(&buf[..n])
@@ -232,6 +238,18 @@ impl StorageBackend for DiskBackend {
             .map_err(|e| CacheError::Io(e.to_string()))?;
 
         let actual_written = hashing_writer.bytes_written();
+        if logical_size < 0 {
+            // The size was unknown up front, so room is made now that it is known.
+            evict_to_fit(
+                &self.lru,
+                &self.current_size,
+                self.max_size,
+                actual_written as u64,
+                &key,
+                &self.root,
+            )
+            .await?;
+        }
 
         // Build the expected digest for verification.
         // When logical_size < 0 (unknown), use actual written size.
@@ -714,5 +732,193 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    async fn try_put(backend: &DiskBackend, data: &[u8]) -> (String, Result<(), CacheError>) {
+        let hash = {
+            use sha2::Digest as _;
+            format!("{:x}", sha2::Sha256::digest(data))
+        };
+        let r = backend
+            .put(
+                EntryKind::CAS,
+                &hash,
+                data.len() as i64,
+                Box::new(std::io::Cursor::new(data.to_vec())),
+            )
+            .await;
+        (hash, r)
+    }
+
+    async fn present(backend: &DiskBackend, hash: &str, size: i64) -> bool {
+        backend
+            .contains(EntryKind::CAS, hash, size)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn a_blob_larger_than_the_store_is_rejected_without_evicting_anything() {
+        let (backend, _dir) = make_backend(100).await;
+        let mut kept = vec![];
+        for i in 0..5u8 {
+            kept.push(put_bytes(&backend, EntryKind::CAS, &[i; 10]).await);
+        }
+        let (big, r) = try_put(&backend, &[9u8; 150]).await;
+        assert!(matches!(
+            r,
+            Err(CacheError::TooLarge {
+                size: 150,
+                max: 100
+            })
+        ));
+        for h in &kept {
+            assert!(present(&backend, h, 10).await, "small blob was evicted");
+        }
+        assert!(!present(&backend, &big, 150).await);
+        assert_eq!(backend.current_size(), 50);
+        assert_eq!(backend.tracked_entries().await, 5);
+        assert_eq!(tmp_files(&_dir), 0);
+    }
+
+    #[tokio::test]
+    async fn a_blob_exactly_the_store_size_is_admitted() {
+        let (backend, _dir) = make_backend(100).await;
+        let old = put_bytes(&backend, EntryKind::CAS, &[1u8; 10]).await;
+        let (h, r) = try_put(&backend, &[2u8; 100]).await;
+        r.unwrap();
+        assert!(present(&backend, &h, 100).await);
+        assert!(!present(&backend, &old, 10).await);
+        assert_eq!(backend.current_size(), 100);
+    }
+
+    #[tokio::test]
+    async fn a_blob_that_fits_after_eviction_evicts_only_the_oldest_entries_needed() {
+        let (backend, _dir) = make_backend(100).await;
+        let mut hs = vec![];
+        for i in 0..5u8 {
+            hs.push(put_bytes(&backend, EntryKind::CAS, &[i; 20]).await);
+        }
+        // 100 used; 50 more needs three 20-byte victims (60 freed), oldest first.
+        let (h, r) = try_put(&backend, &[7u8; 50]).await;
+        r.unwrap();
+        for (i, k) in hs.iter().enumerate() {
+            assert_eq!(present(&backend, k, 20).await, i >= 3, "entry {i}");
+        }
+        assert!(present(&backend, &h, 50).await);
+        assert_eq!(backend.current_size(), 90);
+    }
+
+    #[tokio::test]
+    async fn eviction_never_removes_the_entry_being_replaced() {
+        let (backend, _dir) = make_backend(100).await;
+        let ac = "d".repeat(64);
+        // The replaced AC entry is the oldest, so it would be the first victim.
+        backend
+            .put(
+                EntryKind::AC,
+                &ac,
+                40,
+                Box::new(std::io::Cursor::new(vec![1u8; 40])),
+            )
+            .await
+            .unwrap();
+        let other = put_bytes(&backend, EntryKind::CAS, &[2u8; 60]).await;
+        backend
+            .put(
+                EntryKind::AC,
+                &ac,
+                70,
+                Box::new(std::io::Cursor::new(vec![3u8; 70])),
+            )
+            .await
+            .unwrap();
+        // 70 replaces 40, so 60 must go; the replaced entry itself is credited, not evicted.
+        assert!(!present(&backend, &other, 60).await);
+        assert_eq!(backend.current_size(), 70);
+        assert_eq!(backend.tracked_entries().await, 1);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_size_stream_larger_than_the_store_is_rejected_without_evicting() {
+        let (backend, dir) = make_backend(100).await;
+        let small = put_bytes(&backend, EntryKind::CAS, &[1u8; 30]).await;
+        let data = vec![5u8; 150];
+        let hash = {
+            use sha2::Digest as _;
+            format!("{:x}", sha2::Sha256::digest(&data))
+        };
+        let r = backend
+            .put(
+                EntryKind::CAS,
+                &hash,
+                -1,
+                Box::new(std::io::Cursor::new(data)),
+            )
+            .await;
+        assert!(matches!(r, Err(CacheError::TooLarge { .. })), "{r:?}");
+        assert!(present(&backend, &small, 30).await);
+        assert_eq!(backend.current_size(), 30);
+        assert_eq!(tmp_files(&dir), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_size_stream_that_fits_after_eviction_stays_within_the_limit() {
+        let (backend, _dir) = make_backend(100).await;
+        let mut hs = vec![];
+        for i in 0..3u8 {
+            hs.push(put_bytes(&backend, EntryKind::CAS, &[i; 30]).await);
+        }
+        let data = vec![9u8; 50];
+        let hash = {
+            use sha2::Digest as _;
+            format!("{:x}", sha2::Sha256::digest(&data))
+        };
+        backend
+            .put(
+                EntryKind::CAS,
+                &hash,
+                -1,
+                Box::new(std::io::Cursor::new(data)),
+            )
+            .await
+            .unwrap();
+        assert!(backend.current_size() <= 100, "{}", backend.current_size());
+        assert!(!present(&backend, &hs[0], 30).await);
+        assert!(present(&backend, &hs[2], 30).await);
+        assert!(present(&backend, &hash, 50).await);
+    }
+
+    #[tokio::test]
+    async fn a_stream_longer_than_its_declared_size_cannot_exceed_the_store_limit() {
+        let (backend, dir) = make_backend(100).await;
+        let data = vec![4u8; 150];
+        let hash = {
+            use sha2::Digest as _;
+            format!("{:x}", sha2::Sha256::digest(&data))
+        };
+        let r = backend
+            .put(
+                EntryKind::CAS,
+                &hash,
+                50,
+                Box::new(std::io::Cursor::new(data)),
+            )
+            .await;
+        assert!(matches!(r, Err(CacheError::TooLarge { .. })), "{r:?}");
+        assert_eq!(tmp_files(&dir), 0);
+    }
+
+    #[tokio::test]
+    async fn eviction_that_cannot_make_room_because_of_drift_evicts_nothing() {
+        let (backend, _dir) = make_backend(100).await;
+        let a = put_bytes(&backend, EntryKind::CAS, &[1u8; 30]).await;
+        // Counter drifted far above what the tracked entries hold: no victim set can satisfy it.
+        backend.current_size.store(10_000, Ordering::Relaxed);
+        let (_, r) = try_put(&backend, &[2u8; 50]).await;
+        assert!(matches!(r, Err(CacheError::TooLarge { .. })), "{r:?}");
+        assert!(present(&backend, &a, 30).await);
+        assert_eq!(backend.tracked_entries().await, 1);
     }
 }
