@@ -31,11 +31,11 @@ pub async fn evict_to_fit(
         let path = root.join(key.replace('/', std::path::MAIN_SEPARATOR_STR));
         match std::fs::remove_file(&path) {
             Ok(()) => {
-                current_size.fetch_sub(size, Ordering::Relaxed);
+                sub_saturating(current_size, size);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Already gone: still release the accounting.
-                current_size.fetch_sub(size, Ordering::Relaxed);
+                sub_saturating(current_size, size);
             }
             Err(e) => {
                 // The file is still on disk, so keep it tracked and stop rather than spin.
@@ -44,13 +44,17 @@ pub async fn evict_to_fit(
                 break;
             }
         }
-        if key_is(&path, root, credit.0) {
+        if key == credit.0 {
             credit_bytes = 0;
         }
     }
     Ok(())
 }
 
-fn key_is(path: &Path, root: &Path, key: &str) -> bool {
-    path == root.join(key.replace('/', std::path::MAIN_SEPARATOR_STR))
+/// Subtracts without wrapping: if accounting ever drifted below `n`, a wrap to ~2^64 would make
+/// every later `put` evict the whole cache.
+pub(crate) fn sub_saturating(counter: &AtomicU64, n: u64) {
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+        Some(c.saturating_sub(n))
+    });
 }

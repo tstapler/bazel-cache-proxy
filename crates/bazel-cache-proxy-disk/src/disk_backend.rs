@@ -1,4 +1,4 @@
-use crate::eviction::evict_to_fit;
+use crate::eviction::{evict_to_fit, sub_saturating};
 use async_trait::async_trait;
 use bazel_cache_proxy_core::{
     backend::StorageBackend, digest::Digest, entry_kind::EntryKind, error::CacheError,
@@ -28,6 +28,9 @@ impl Drop for TmpGuard {
     }
 }
 
+/// Filesystem backend. Unlink and rename run while holding the LRU lock (that is what keeps
+/// tracking and disk consistent), so the cache directory must be on a local disk: a slow or
+/// network filesystem makes `contains`/`get` queue behind those calls.
 pub struct DiskBackend {
     root: PathBuf,
     max_size: u64,
@@ -82,7 +85,7 @@ impl DiskBackend {
                         // is neither immortal nor counted against `max_size`.
                         if let Some((old_key, old_size)) = lru.push(key, size) {
                             let _ = tokio::fs::remove_file(root.join(&old_key)).await;
-                            total_size -= old_size;
+                            total_size = total_size.saturating_sub(old_size);
                         }
                     }
                 }
@@ -265,7 +268,7 @@ impl StorageBackend for DiskBackend {
                 let pushed = lru.push(key.clone(), actual_size);
                 self.current_size.fetch_add(actual_size, Ordering::Relaxed);
                 if let Some((k, old)) = pushed {
-                    self.current_size.fetch_sub(old, Ordering::Relaxed);
+                    sub_saturating(&self.current_size, old);
                     if k != key {
                         // LRU at capacity: the dropped entry's file must go too.
                         let _ = std::fs::remove_file(self.root.join(&k));
@@ -288,7 +291,7 @@ impl StorageBackend for DiskBackend {
             Err(e) => return Err(CacheError::Io(e.to_string())),
         }
         if let Some(size) = lru.pop(&key) {
-            self.current_size.fetch_sub(size, Ordering::Relaxed);
+            sub_saturating(&self.current_size, size);
         }
         Ok(())
     }
@@ -632,6 +635,82 @@ mod tests {
         assert_eq!(backend.current_size(), 80);
         assert!(backend
             .contains(EntryKind::AC, &ac, 80)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn drift_below_a_victims_size_does_not_wrap_the_counter() {
+        let (backend, dir) = make_backend(100).await;
+        let a = put_bytes(&backend, EntryKind::CAS, &[1u8; 60]).await;
+        // Simulate drift: the file is gone and the counter is below the tracked size.
+        std::fs::remove_file(dir.path().join("CAS").join(&a)).unwrap();
+        backend.current_size.store(50, Ordering::Relaxed);
+        put_bytes(&backend, EntryKind::CAS, &[2u8; 70]).await;
+        assert_eq!(
+            backend.current_size(),
+            70,
+            "a wrapped counter would be ~2^64"
+        );
+        // The same guard on delete.
+        backend.current_size.store(10, Ordering::Relaxed);
+        let b = put_bytes(&backend, EntryKind::CAS, &[3u8; 20]).await;
+        backend.current_size.store(5, Ordering::Relaxed);
+        backend.delete(EntryKind::CAS, &b).await.unwrap();
+        assert!(backend.current_size() < 1 << 32);
+    }
+
+    #[tokio::test]
+    async fn replacing_an_entry_at_the_limit_evicts_nothing_else() {
+        let (backend, _dir) = make_backend(100).await;
+        let x = put_bytes(&backend, EntryKind::CAS, &[1u8; 60]).await;
+        let y = put_bytes(&backend, EntryKind::CAS, &[2u8; 40]).await;
+        assert_eq!(backend.current_size(), 100);
+        // Same content again: a replacement needs no extra room.
+        put_bytes(&backend, EntryKind::CAS, &[2u8; 40]).await;
+        assert!(backend
+            .contains(EntryKind::CAS, &x, 60)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(backend
+            .contains(EntryKind::CAS, &y, 40)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(backend.current_size(), 100);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_unlink_keeps_the_victim_tracked() {
+        use std::os::unix::fs::PermissionsExt;
+        let (backend, dir) = make_backend(100).await;
+        let x = put_bytes(&backend, EntryKind::CAS, &[1u8; 60]).await;
+        let cas = dir.path().join("CAS");
+        std::fs::set_permissions(&cas, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let writable = std::fs::File::create(cas.join("probe")).is_ok();
+        if writable {
+            // Running as root: permissions do not apply, so the failure cannot be forced.
+            let _ = std::fs::remove_file(cas.join("probe"));
+            std::fs::set_permissions(&cas, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let r = backend
+            .put(
+                EntryKind::CAS,
+                &"c".repeat(64),
+                60,
+                Box::new(std::io::Cursor::new(vec![9u8; 60])),
+            )
+            .await;
+        std::fs::set_permissions(&cas, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(r.is_err());
+        assert_eq!(backend.tracked_entries().await, 1);
+        assert_eq!(backend.current_size(), 60);
+        assert!(backend
+            .contains(EntryKind::CAS, &x, 60)
             .await
             .unwrap()
             .is_some());

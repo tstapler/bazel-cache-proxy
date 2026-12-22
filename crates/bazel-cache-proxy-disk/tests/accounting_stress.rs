@@ -57,19 +57,25 @@ async fn run(c: &Cfg, seed: u64) -> Option<String> {
                     .wrapping_mul(6364136223846793005)
                     .wrapping_add(1442695040888963407);
                 let (h, d) = &blobs[(x >> 33) as usize % blobs.len()];
+                // AC keys share the hash space but are distinct entries.
+                let kind = if (x >> 45).is_multiple_of(4) {
+                    EntryKind::AC
+                } else {
+                    EntryKind::CAS
+                };
                 match (x >> 20) % 10 {
                     0..=5 => {
                         let r = std::io::Cursor::new(d.clone());
-                        let _ = b.put(EntryKind::CAS, h, d.len() as i64, Box::new(r)).await;
+                        let _ = b.put(kind, h, d.len() as i64, Box::new(r)).await;
                     }
                     6 | 7 => {
-                        let _ = b.contains(EntryKind::CAS, h, 0).await;
+                        let _ = b.contains(kind, h, 0).await;
                     }
                     8 => {
-                        let _ = b.get(EntryKind::CAS, h, 0).await;
+                        let _ = b.get(kind, h, 0).await;
                     }
                     _ if delete => {
-                        let _ = b.delete(EntryKind::CAS, h).await;
+                        let _ = b.delete(kind, h).await;
                     }
                     _ => {}
                 }
@@ -84,7 +90,9 @@ async fn run(c: &Cfg, seed: u64) -> Option<String> {
     }
     let (bytes, files, tmp) = on_disk(dir.path());
     let (tracked, entries) = (b.current_size(), b.tracked_entries().await);
-    (tracked != bytes || entries != files || tmp != 0).then(|| {
+    // Concurrent puts each check room before either adds, so allow one blob (<= 450 B) per worker.
+    let over = c.max_size < 100_000 && tracked > c.max_size + 8 * 450;
+    (tracked != bytes || entries != files || tmp != 0 || over).then(|| {
         format!(
             "max={} cap={} delete={} seed={seed}: tracked={tracked} real={bytes} entries={entries} files={files} tmp={tmp}",
             c.max_size, c.lru_cap, c.delete
