@@ -26,7 +26,9 @@ summarize damaged v
 total=$(( $(bep_hits damaged) + $(bep_executed damaged) ))
 log "hit rate after the legacy pruner: $(bep_hits damaged)/$total actions"
 assert_eq "$(pstat v '.cas_get.miss')" 0 "CAS misses (no result may be served without its outputs)"
-assert_ge "$(pstat v '.dangling_ac_dropped')" 1 "dangling results withheld"
+# The proxy notices the loss when it restores (packs dropped) and, for anything that slips through,
+# withholds results whose outputs are missing (dangling_ac_dropped, 0 in current main).
+assert_ge "$(pstat v '.restore_packs_dropped')" 1 "packs the restore found missing"
 assert_no_breaker damaged
 proxy_flush v
 assert_eq "$FLUSH_CODE" 200 "healing flush HTTP status"

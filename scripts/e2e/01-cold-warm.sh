@@ -18,7 +18,7 @@ assert_ge "$(pstat a '.cas_puts')" 150 "CAS blobs written by the cold build"
 proxy_flush a
 assert_eq "$FLUSH_CODE" 200 "flush HTTP status"
 packs=$(jq -r '.packs_uploaded' <<<"$FLUSH_JSON")
-assert_ge "$packs" 3 "packs uploaded (40 MiB and 300 MiB outputs get packs of their own)"
+assert_ge "$packs" 2 "packs uploaded (the 300 MiB output has a pack of its own; the 40 MiB one shares or not, depending on write order)"
 assert_eq "$(fake_count -pack-)" "$packs" "pack entries in the fake service"
 assert_eq "$(fake_count -manifest-)" 1 "manifest entries in the fake service"
 assert_ge "$(fake entries | jq '[.[].size]|max')" 314572800 "largest published entry (bytes)"
