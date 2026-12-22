@@ -88,6 +88,10 @@ and signed storage URLs are never logged. See [SECURITY.md](SECURITY.md).
   does not grow with `max_pack_bytes` or `max_blob_bytes`. Scratch disk holds up to four
   downloaded packs on restore, or one pack being built. A blob larger than `max_pack_bytes`
   becomes its own pack.
+- Pack keys end in `-f<flush>-<index>`. A repo-side cache pruner that groups keys by stripping the
+  trailing number sees one family per flush and keeping "the newest N per family" deletes the rest
+  of the flush, so the manifest lists packs that are gone (observed in `tstapler/stapler-squad`,
+  fixed in tstapler/stapler-squad#2172). Exempt `-pack-`/`-manifest-` keys from such rules.
 - Each compaction (every `max_packs` packs) leaves the old packs and manifests in the
   repository budget until GitHub evicts them.
 - `--remote_cache_compression` is accepted but has no effect over HTTP (Bazel sends uncompressed
