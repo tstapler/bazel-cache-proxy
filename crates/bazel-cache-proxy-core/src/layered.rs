@@ -201,6 +201,14 @@ impl StorageBackend for LayeredBackend {
         self.l1.flush().await?;
         self.l2.flush().await
     }
+
+    async fn flush_by(
+        &self,
+        cutoff: Option<tokio::time::Instant>,
+    ) -> Result<crate::backend::FlushReport, CacheError> {
+        self.l1.flush_by(cutoff).await?;
+        self.l2.flush_by(cutoff).await
+    }
 }
 
 #[cfg(test)]

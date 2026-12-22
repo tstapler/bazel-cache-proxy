@@ -19,7 +19,7 @@ in a final step:
   continue-on-error: true    # a cache upload problem must not fail the build
   timeout-minutes: 10        # hard stop for the step
   run: |
-    curl -fsS --max-time 540 -X POST http://127.0.0.1:9090/admin/flush | tee flush.json
+    curl -sS --fail-with-body --max-time 540 -X POST http://127.0.0.1:9090/admin/flush | tee flush.json
     curl -fsS http://127.0.0.1:9090/admin/stats | tee -a "$GITHUB_STEP_SUMMARY"
 ```
 
@@ -29,8 +29,9 @@ in a final step:
   grace period, so a large upload may be cut off. The next run then restores the previous manifest and
   republishes, so nothing is corrupted.
 - If you stop the proxy yourself (`kill -TERM`), it flushes bounded by
-  `shutdown_flush_timeout_secs` (default 120) and exits 1 if that fails. The stats line is
+  `shutdown_flush_timeout_secs` (default 120; a gha `flush_deadline_secs` must leave 30 s of it) and exits 1 if that fails. The stats line is
   logged either way: `grep 'bazel-cache-proxy stats:' proxy.log`.
+- A flush that could publish only some packs still answers 200: check `partial`, `warnings` and `blobs_pending` ([partial flushes](../reference/configuration.md#partial-flushes)). `--fail-with-body` prints the reason when it answers 5xx.
 - Read the flush JSON: `skipped_reason` says why nothing was published, and `incomplete` flags a
   manifest that may omit something (the next run repairs it).
 - Hit rate and timings are in `/admin/stats` ([fields](../reference/stats.md)); `ac_get.hit_rate`
