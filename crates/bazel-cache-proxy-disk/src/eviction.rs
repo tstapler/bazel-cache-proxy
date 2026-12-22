@@ -54,7 +54,13 @@ pub async fn evict_to_fit(
 /// Subtracts without wrapping: if accounting ever drifted below `n`, a wrap to ~2^64 would make
 /// every later `put` evict the whole cache.
 pub(crate) fn sub_saturating(counter: &AtomicU64, n: u64) {
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-        Some(c.saturating_sub(n))
-    });
+    let mut cur = counter.load(Ordering::Relaxed);
+    while let Err(seen) = counter.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(n),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        cur = seen;
+    }
 }
