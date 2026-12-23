@@ -135,6 +135,19 @@ impl GhaConfig {
                 self.max_packs
             ));
         }
+        if !(1..=22).contains(&self.compression_level) {
+            return Err(format!(
+                "gha compression_level = {} must be between 1 and 22",
+                self.compression_level
+            ));
+        }
+        let w = self.compression_window_log;
+        if w != 0 && !(10..=bazel_cache_proxy_gha::pack::MAX_WINDOW_LOG).contains(&w) {
+            return Err(format!(
+                "gha compression_window_log = {w} must be 0 or between 10 and {}",
+                bazel_cache_proxy_gha::pack::MAX_WINDOW_LOG
+            ));
+        }
         if shutdown_timeout_secs <= FLUSH_DEADLINE_MARGIN_SECS {
             return Err(format!(
                 "shutdown_flush_timeout_secs = {shutdown_timeout_secs} is too short for the gha backend: \
@@ -329,6 +342,23 @@ type = "gha"
 "#;
         let config: Config = toml::from_str(toml).unwrap();
         assert!(matches!(config.backend, BackendConfig::Gha(_)));
+    }
+
+    #[test]
+    fn out_of_range_gha_compression_settings_fail_validation() {
+        for extra in [
+            "compression_level = 0",
+            "compression_level = 23",
+            "compression_window_log = 28",
+            "compression_window_log = 5",
+        ] {
+            let c: Config =
+                toml::from_str(&format!("[backend]\ntype = \"gha\"\n{extra}\n")).unwrap();
+            assert!(
+                c.backend.validate(c.shutdown_flush_timeout_secs).is_err(),
+                "{extra}"
+            );
+        }
     }
 
     #[test]
