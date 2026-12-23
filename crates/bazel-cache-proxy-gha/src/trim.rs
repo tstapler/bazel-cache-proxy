@@ -23,13 +23,13 @@ pub(crate) struct TrimStats {
     pub dropped_blobs: u64,
 }
 
-struct Entry {
-    hash: String,
-    size: u64,
-    mtime: SystemTime,
+pub(crate) struct Entry {
+    pub hash: String,
+    pub size: u64,
+    pub mtime: SystemTime,
 }
 
-fn list(root: &Path, kind: EntryKind) -> Vec<Entry> {
+pub(crate) fn list(root: &Path, kind: EntryKind) -> Vec<Entry> {
     let Ok(rd) = std::fs::read_dir(root.join(kind.path_segment())) else {
         return Vec::new();
     };
@@ -48,7 +48,7 @@ fn list(root: &Path, kind: EntryKind) -> Vec<Entry> {
 
 /// Everything action result `bytes` needs, or `None` if it cannot be listed (undecodable, a name
 /// that is not a hash, or an unreadable or oversized tree).
-fn referenced(root: &Path, bytes: &[u8]) -> Option<ActionInfo> {
+pub(crate) fn referenced(root: &Path, bytes: &[u8]) -> Option<ActionInfo> {
     ActionInfo::parse(bytes, &mut |tree| {
         let path = root.join(EntryKind::CAS.path_segment()).join(tree);
         if std::fs::metadata(&path).ok()?.len() > TREE_READ_CAP {

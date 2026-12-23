@@ -47,6 +47,7 @@ circuit breaker `failure` with threshold 10 over 60 s, `--remote_download_toplev
 | `12-staggered-visibility` | The service serves each pack only 4 s after it was finalized (`visible_after_ms` fault) and eight packs are saved in well under that: the flush verifies after all saves, so it is not partial and every blob is served after a restore. No Bazel. |
 | `13-restore-over-limit` | The restored cache (24 MB) is larger than `max_local_bytes` (10 MiB), as when stapler-squad's 11.6 GB cold set met an 8 GiB limit and the hit rate fell to 0.0: the store shrinks by whole actions, so about 10 or more of 40 action results are still served and every served one has all its outputs. No Bazel. |
 | `14-value-eviction` | The same over-limit restore, but every fourth of 40 actions took an hour to build and the rest a second: the default `value` policy keeps all 10 hour-long ones (and every served action has all its outputs); `eviction_policy = "lru"` keeps only the newest, so at most 6 of them. No Bazel. |
+| `15-sweep-unreachable` | Opening after a restore deletes the 6 restored CAS blobs no action result reaches, and the rewrite (`max_packs = 2`) leaves them out (`blobs_swept`), keeps every output file and stdout blob an action result names, and keeps a blob written in the sweeping run whose action result has not arrived. After a restore the swept blobs answer 404. No Bazel. |
 
 ## CI
 

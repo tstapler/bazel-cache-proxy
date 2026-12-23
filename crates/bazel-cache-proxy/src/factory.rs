@@ -87,6 +87,7 @@ async fn build_gha(
         max_blob_bytes: c.max_blob_bytes.as_u64(),
         max_packs: c.max_packs,
         upload,
+        sweep_unreachable: c.sweep_unreachable,
         flush_deadline: std::time::Duration::from_secs(c.flush_deadline(shutdown_timeout_secs)),
         run_id: PackConfig::default_run_id(),
     };

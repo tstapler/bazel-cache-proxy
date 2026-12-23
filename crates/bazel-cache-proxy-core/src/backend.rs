@@ -24,6 +24,8 @@ pub struct FlushReport {
     pub packs_failed: u64,
     /// Blobs left unpublished by this flush (still on local disk; the next flush retries).
     pub blobs_pending: u64,
+    /// CAS blobs left out of a rewrite because no action result reaches them.
+    pub blobs_swept: u64,
     /// Blobs currently quarantined (kept local, not published); see the configuration reference.
     pub blobs_quarantined: u64,
     /// Human-readable reasons for `partial`, one per failed or skipped pack.
