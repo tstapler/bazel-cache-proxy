@@ -2074,6 +2074,9 @@ impl PackBackend {
                             .into(),
                     );
                     uploaded = Vec::new();
+                    // Nothing of this run was published: offer it all again next flush.
+                    requeue.extend(up.failed);
+                    requeue.extend(taken.iter().cloned());
                 } else {
                     uploaded = up.uploaded;
                     persisted.extend(up.persisted);
@@ -5133,7 +5136,7 @@ mod tests {
         let mut c2 = cfg(&d2, "2-1");
         c2.max_packs = 6;
         let b2 = PackBackend::open(c2, t.clone()).await.unwrap();
-        put_with_acs(&b2, &d2, 2, 2, true).await;
+        let (new_blobs, _) = put_with_acs(&b2, &d2, 2, 2, true).await;
         // The third-newest chunk holds one of the old blobs.
         *t.fail_saves.lock().unwrap() = Some(|k| k.contains("-f1-3"));
         let r = b2.flush().await.unwrap();
@@ -5154,6 +5157,17 @@ mod tests {
         }
         for h in &old_blobs {
             assert!(read(&b3, EntryKind::CAS, h).await.is_some(), "blob lost");
+        }
+
+        // The run's own data is offered again: once the service recovers it is published.
+        *t.fail_saves.lock().unwrap() = None;
+        b2.flush().await.unwrap();
+        let (b4, _d4) = restored(&t, "4-1").await;
+        for h in new_blobs.iter().chain(&old_blobs) {
+            assert!(
+                read(&b4, EntryKind::CAS, h).await.is_some(),
+                "blob lost after recovery"
+            );
         }
     }
 
@@ -5552,7 +5566,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blobs_of_packs_dropped_to_fit_max_packs_stop_counting_as_persisted() {
+    async fn an_incomplete_overflowing_rewrite_keeps_the_blobs_of_the_chain_persisted() {
         let t = Arc::new(FakeTransport::default());
         let (b1, d1) = restored(&t, "1-1").await;
         let old = put_packs(&b1, 1, &d1, 27).await;
