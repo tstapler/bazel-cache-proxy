@@ -88,6 +88,8 @@ pub struct PackConfig {
     /// Local disk cache directory.
     pub root: PathBuf,
     pub max_local_bytes: u64,
+    /// How the local store (and a restore that overflows it) picks what to drop.
+    pub eviction_policy: bazel_cache_proxy_disk::EvictionPolicy,
     /// Uncompressed bytes per pack (built into a temp file, uploaded in blocks).
     pub max_pack_bytes: u64,
     /// Largest single blob that is persisted, as a pack of its own when it exceeds
@@ -332,11 +334,13 @@ impl PackBackend {
         // The packs were unpacked beside the LRU, so the store may exceed its limit; shrink it by
         // whole actions rather than let eviction pick blobs one at a time.
         {
-            let (root, max) = (cfg.root.clone(), cfg.max_local_bytes);
+            let (root, max, policy) = (cfg.root.clone(), cfg.max_local_bytes, cfg.eviction_policy);
             let protect: HashSet<String> = state.new_blobs.iter().map(|b| b.1.clone()).collect();
-            tokio::task::spawn_blocking(move || crate::trim::trim_to_budget(&root, max, &protect))
-                .await
-                .map_err(|e| CacheError::Internal(e.to_string()))?;
+            tokio::task::spawn_blocking(move || {
+                crate::trim::trim_to_budget(&root, max, &protect, policy)
+            })
+            .await
+            .map_err(|e| CacheError::Internal(e.to_string()))?;
         }
         if cfg.sweep_unreachable && cfg.upload && !state.restore_unsafe && !state.degraded {
             let root = cfg.root.clone();
@@ -346,7 +350,9 @@ impl PackBackend {
             state.persisted.retain(|h| !swept.contains(h));
             state.swept = swept.len() as u64;
         }
-        let local = DiskBackend::new(cfg.root.clone(), cfg.max_local_bytes).await?;
+        let local =
+            DiskBackend::with_policy(cfg.root.clone(), cfg.max_local_bytes, cfg.eviction_policy)
+                .await?;
         Ok(Self {
             local,
             transport,
@@ -2503,6 +2509,7 @@ mod tests {
             prefix: "t".into(),
             root: dir.path().to_path_buf(),
             max_local_bytes: 1 << 30,
+            eviction_policy: Default::default(),
             max_pack_bytes: 1 << 20,
             max_blob_bytes: 0,
             max_packs: 8,

@@ -4,12 +4,10 @@
 //! (what LRU eviction does) turns a store at 69% of the cold set into a cache that hits almost
 //! nothing. Keeping complete actions, newest first, keeps roughly that share of the actions.
 
-use crate::pack::{is_hash, Tree, TREE_READ_CAP};
-use bazel_cache_proxy_core::{
-    entry_kind::EntryKind,
-    proto::reapi::{ActionResult, Digest as CasDigest},
-};
-use prost::Message;
+use crate::pack::{is_hash, TREE_READ_CAP};
+use bazel_cache_proxy_core::entry_kind::EntryKind;
+use bazel_cache_proxy_disk::value::{tree_file_digests, ActionInfo, ValueIndex};
+use bazel_cache_proxy_disk::EvictionPolicy;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::SystemTime;
@@ -48,74 +46,145 @@ pub(crate) fn list(root: &Path, kind: EntryKind) -> Vec<Entry> {
         .collect()
 }
 
-fn add(out: &mut Vec<String>, d: &Option<CasDigest>) -> Option<()> {
-    if let Some(d) = d.as_ref().filter(|d| d.size_bytes > 0) {
-        if !is_hash(&d.hash) {
+/// Everything action result `bytes` needs, or `None` if it cannot be listed (undecodable, a name
+/// that is not a hash, or an unreadable or oversized tree).
+pub(crate) fn referenced(root: &Path, bytes: &[u8]) -> Option<ActionInfo> {
+    ActionInfo::parse(bytes, &mut |tree| {
+        let path = root.join(EntryKind::CAS.path_segment()).join(tree);
+        if std::fs::metadata(&path).ok()?.len() > TREE_READ_CAP {
             return None;
         }
-        out.push(d.hash.clone());
-    }
-    Some(())
+        tree_file_digests(&std::fs::read(&path).ok()?)
+    })
 }
 
-/// Every non-empty CAS blob `bytes` (an action result) needs, or `None` if it cannot be listed
-/// (undecodable, a name that is not a hash, or an unreadable or oversized tree).
-pub(crate) fn referenced(
-    root: &Path,
-    bytes: &[u8],
-    trees: &mut HashMap<String, Option<Vec<String>>>,
-) -> Option<Vec<String>> {
-    let r = ActionResult::decode(bytes).ok()?;
-    let mut out = Vec::new();
-    for f in &r.output_files {
-        add(&mut out, &f.digest)?;
-    }
-    add(&mut out, &r.stdout_digest)?;
-    add(&mut out, &r.stderr_digest)?;
-    for d in &r.output_directories {
-        add(&mut out, &d.tree_digest)?;
-        let Some(t) = d.tree_digest.as_ref().filter(|t| t.size_bytes > 0) else {
-            continue;
-        };
-        let files = trees
-            .entry(t.hash.clone())
-            .or_insert_with(|| tree_files(root, &t.hash))
-            .clone()?;
-        out.extend(files);
-    }
-    Some(out)
+/// An action result that is complete locally, with what it needs.
+struct Candidate<'a> {
+    ac: &'a Entry,
+    info: ActionInfo,
 }
 
-fn tree_files(root: &Path, hash: &str) -> Option<Vec<String>> {
-    let path = root.join(EntryKind::CAS.path_segment()).join(hash);
-    if std::fs::metadata(&path).ok()?.len() > TREE_READ_CAP {
-        return None;
-    }
-    let tree = Tree::decode(std::fs::read(&path).ok()?.as_slice()).ok()?;
-    let mut out = Vec::new();
-    for f in tree
-        .root
+/// What to keep: action results and CAS blobs by hash.
+struct Keep {
+    acs: HashSet<String>,
+    cas: HashSet<String>,
+}
+
+/// Complete actions, newest first, until `budget` is used; leftover room goes to loose blobs.
+fn keep_newest(
+    cands: &[Candidate],
+    cas: &HashMap<String, Entry>,
+    pinned: &HashSet<String>,
+    budget: u64,
+) -> Keep {
+    let mut keep = Keep {
+        acs: HashSet::new(),
+        cas: HashSet::new(),
+    };
+    let mut used: u64 = pinned
         .iter()
-        .chain(tree.children.iter())
-        .flat_map(|d| d.files.iter())
-    {
-        let d = f.digest.as_ref()?;
-        if d.size_bytes == 0 {
-            continue; // the empty blob is never stored
+        .filter_map(|h| cas.get(h))
+        .map(|e| e.size)
+        .sum();
+    let mut named: HashSet<&str> = HashSet::new();
+    for c in cands {
+        named.extend(c.info.refs.iter().map(|r| r.0.as_str()));
+        let fresh: HashSet<&String> = c
+            .info
+            .refs
+            .iter()
+            .map(|r| &r.0)
+            .filter(|h| !keep.cas.contains(*h) && !pinned.contains(*h))
+            .collect();
+        let cost = c.ac.size + fresh.iter().map(|h| cas[*h].size).sum::<u64>();
+        if used + cost <= budget {
+            used += cost;
+            keep.cas.extend(fresh.into_iter().cloned());
+            keep.acs.insert(c.ac.hash.clone());
         }
-        if !is_hash(&d.hash) {
-            return None;
-        }
-        out.push(d.hash.clone());
     }
-    Some(out)
+    // Blobs no action result names are the cheapest to lose, but use leftover room, newest first.
+    let mut loose: Vec<&Entry> = cas
+        .values()
+        .filter(|e| !named.contains(e.hash.as_str()) && !pinned.contains(&e.hash))
+        .collect();
+    loose.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.hash.cmp(&b.hash)));
+    for e in loose {
+        if used + e.size <= budget {
+            used += e.size;
+            keep.cas.insert(e.hash.clone());
+        }
+    }
+    keep
+}
+
+/// Replays the store through the value policy oldest first, evicting whenever it overflows
+/// `budget`, so what survives is what the runtime policy would have kept had it seen the same
+/// history: high rebuild cost per byte, with age pulling stale entries out.
+fn keep_valuable(
+    cands: &[Candidate],
+    cas: &HashMap<String, Entry>,
+    pinned: &HashSet<String>,
+    budget: u64,
+) -> Keep {
+    enum Event<'a> {
+        Action(&'a Candidate<'a>),
+        Blob(&'a Entry),
+    }
+    let mut ix = ValueIndex::new();
+    for h in pinned {
+        if let Some(e) = cas.get(h) {
+            ix.insert_blob(h, e.size, true);
+        }
+    }
+    let named: HashSet<&str> = cands
+        .iter()
+        .flat_map(|c| c.info.refs.iter().map(|r| r.0.as_str()))
+        .collect();
+    let mut events: Vec<(SystemTime, &str, Event)> = cands
+        .iter()
+        .map(|c| (c.ac.mtime, c.ac.hash.as_str(), Event::Action(c)))
+        .chain(
+            cas.values()
+                .filter(|e| !named.contains(e.hash.as_str()) && !pinned.contains(&e.hash))
+                .map(|e| (e.mtime, e.hash.as_str(), Event::Blob(e))),
+        )
+        .collect();
+    events.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    for (_, _, ev) in events {
+        match ev {
+            Event::Blob(e) => ix.insert_blob(&e.hash, e.size, false),
+            Event::Action(c) => {
+                for (h, _) in &c.info.refs {
+                    ix.insert_blob(h, cas[h].size, pinned.contains(h));
+                }
+                ix.insert_action(&c.ac.hash, c.ac.size, &c.info);
+            }
+        }
+        while ix.bytes() > budget && ix.evict_one().is_some() {}
+    }
+    Keep {
+        acs: cands
+            .iter()
+            .filter(|c| ix.has_action(&c.ac.hash))
+            .map(|c| c.ac.hash.clone())
+            .collect(),
+        cas: cas.keys().filter(|h| ix.has_blob(h)).cloned().collect(),
+    }
 }
 
 /// If the store under `root` holds more than `max_bytes` (0 = unbounded), keeps complete actions
-/// newest first until about 90% of it is used and deletes the rest. Blobs no action names are
-/// kept only if room is left. Blobs in `protect` (waiting for their first upload) are
-/// never deleted; action results are not protected, since one without its outputs is useless. An action result with an output that is not local is dropped.
-pub(crate) fn trim_to_budget(root: &Path, max_bytes: u64, protect: &HashSet<String>) -> TrimStats {
+/// until about 90% of it is used and deletes the rest: the newest first under `Lru`, the most
+/// valuable first under `Value` (see [`keep_valuable`]). Blobs no action names are kept only if
+/// room is left. Blobs in `protect` (waiting for their first upload) are never deleted; action
+/// results are not protected, since one without its outputs is useless. An action result with an
+/// output that is not local is dropped.
+pub(crate) fn trim_to_budget(
+    root: &Path,
+    max_bytes: u64,
+    protect: &HashSet<String>,
+    policy: EvictionPolicy,
+) -> TrimStats {
     let mut stats = TrimStats::default();
     let mut cas: HashMap<String, Entry> = list(root, EntryKind::CAS)
         .into_iter()
@@ -129,44 +198,29 @@ pub(crate) fn trim_to_budget(root: &Path, max_bytes: u64, protect: &HashSet<Stri
     let budget = max_bytes - max_bytes / HEADROOM_DIVISOR;
     acs.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.hash.cmp(&b.hash)));
 
-    let (mut used, mut trees) = (0u64, HashMap::new());
-    let (mut keep_cas, mut named): (HashSet<String>, HashSet<String>) = Default::default();
-    let mut keep_acs = HashSet::new();
-    for ac in &acs {
-        let path = root.join(EntryKind::AC.path_segment()).join(&ac.hash);
-        let refs = (ac.size <= TREE_READ_CAP)
-            .then(|| std::fs::read(&path).ok())
-            .flatten()
-            .and_then(|b| referenced(root, &b, &mut trees))
-            .filter(|refs| refs.iter().all(|h| cas.contains_key(h)));
-        let Some(refs) = refs else { continue };
-        named.extend(refs.iter().cloned());
-        let fresh: HashSet<&String> = refs.iter().filter(|h| !keep_cas.contains(*h)).collect();
-        let cost = ac.size + fresh.iter().map(|h| cas[*h].size).sum::<u64>();
-        if used + cost <= budget {
-            used += cost;
-            keep_cas.extend(fresh.into_iter().cloned());
-            keep_acs.insert(ac.hash.clone());
-        }
-    }
-    stats.kept_actions = keep_acs.len() as u64;
-    stats.dropped_actions = acs.len() as u64 - stats.kept_actions;
-
-    // Blobs no action result names are the cheapest to lose, but use leftover room, newest first.
-    let mut loose: Vec<&Entry> = cas.values().filter(|e| !named.contains(&e.hash)).collect();
-    loose.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.hash.cmp(&b.hash)));
-    let loose_keep: Vec<String> = loose
-        .into_iter()
-        .filter(|e| {
-            let fits = used + e.size <= budget;
-            if fits {
-                used += e.size;
-            }
-            fits
+    let cands: Vec<Candidate> = acs
+        .iter()
+        .filter_map(|ac| {
+            let path = root.join(EntryKind::AC.path_segment()).join(&ac.hash);
+            let info = (ac.size <= TREE_READ_CAP)
+                .then(|| std::fs::read(&path).ok())
+                .flatten()
+                .and_then(|b| referenced(root, &b))
+                .filter(|i| i.refs.iter().all(|(h, _)| cas.contains_key(h)))?;
+            Some(Candidate { ac, info })
         })
-        .map(|e| e.hash.clone())
         .collect();
-    keep_cas.extend(loose_keep);
+    let pinned: HashSet<String> = protect
+        .iter()
+        .filter(|h| cas.contains_key(*h))
+        .cloned()
+        .collect();
+    let keep = match policy {
+        EvictionPolicy::Lru => keep_newest(&cands, &cas, &pinned, budget),
+        EvictionPolicy::Value => keep_valuable(&cands, &cas, &pinned, budget),
+    };
+    stats.kept_actions = keep.acs.len() as u64;
+    stats.dropped_actions = acs.len() as u64 - stats.kept_actions;
 
     let remove = |kind: EntryKind, hash: &str| match std::fs::remove_file(
         root.join(kind.path_segment()).join(hash),
@@ -177,13 +231,13 @@ pub(crate) fn trim_to_budget(root: &Path, max_bytes: u64, protect: &HashSet<Stri
             false
         }
     };
-    for ac in acs.iter().filter(|a| !keep_acs.contains(&a.hash)) {
+    for ac in acs.iter().filter(|a| !keep.acs.contains(&a.hash)) {
         remove(EntryKind::AC, &ac.hash);
     }
     for h in cas
         .drain()
         .map(|(h, _)| h)
-        .filter(|h| !keep_cas.contains(h) && !protect.contains(h))
+        .filter(|h| !keep.cas.contains(h) && !protect.contains(h))
     {
         stats.dropped_blobs += remove(EntryKind::CAS, &h) as u64;
     }
@@ -192,7 +246,8 @@ pub(crate) fn trim_to_budget(root: &Path, max_bytes: u64, protect: &HashSet<Stri
         dropped_actions = stats.dropped_actions,
         dropped_blobs = stats.dropped_blobs,
         max_bytes,
-        "restored store exceeded max_local_bytes; kept the newest complete actions"
+        ?policy,
+        "restored store exceeded max_local_bytes; kept complete actions"
     );
     stats
 }
@@ -200,6 +255,9 @@ pub(crate) fn trim_to_budget(root: &Path, max_bytes: u64, protect: &HashSet<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pack::Tree;
+    use bazel_cache_proxy_core::proto::reapi::{ActionResult, Digest as CasDigest};
+    use prost::Message;
     use sha2::{Digest, Sha256};
 
     fn write(root: &Path, kind: EntryKind, hash: &str, data: &[u8], age_s: u64) {
@@ -239,6 +297,25 @@ mod tests {
         k
     }
 
+    fn costly_action(
+        root: &Path,
+        key: &str,
+        outs: &[(&str, i64)],
+        age_s: u64,
+        cost_s: u64,
+    ) -> String {
+        let mut ar = ActionResult::decode(
+            std::fs::read(root.join("AC").join(action(root, key, outs, age_s)))
+                .unwrap()
+                .as_slice(),
+        )
+        .unwrap();
+        ar.execution_metadata = bazel_cache_proxy_disk::value::exec_metadata(cost_s * 1_000_000);
+        let k = format!("{:x}", Sha256::digest(key.as_bytes()));
+        write(root, EntryKind::AC, &k, &ar.encode_to_vec(), age_s);
+        k
+    }
+
     fn has(root: &Path, kind: EntryKind, h: &str) -> bool {
         root.join(kind.path_segment()).join(h).exists()
     }
@@ -249,11 +326,11 @@ mod tests {
         let o = blob(d.path(), "a", 100, 5);
         action(d.path(), "x", &[(&o, 100)], 5);
         assert_eq!(
-            trim_to_budget(d.path(), 1000, &HashSet::new()),
+            trim_to_budget(d.path(), 1000, &HashSet::new(), EvictionPolicy::Lru),
             TrimStats::default()
         );
         assert_eq!(
-            trim_to_budget(d.path(), 0, &HashSet::new()),
+            trim_to_budget(d.path(), 0, &HashSet::new(), EvictionPolicy::Lru),
             TrimStats::default()
         );
         assert!(has(d.path(), EntryKind::CAS, &o));
@@ -268,7 +345,7 @@ mod tests {
         let old = action(r, "old", &[(&o1, 400), (&o2, 400)], 90);
         let new = action(r, "new", &[(&n1, 400), (&n2, 400)], 10);
         // Room for one action (about 900 bytes of 990), not two.
-        let s = trim_to_budget(r, 1100, &HashSet::new());
+        let s = trim_to_budget(r, 1100, &HashSet::new(), EvictionPolicy::Lru);
         assert_eq!(
             (s.kept_actions, s.dropped_actions, s.dropped_blobs),
             (1, 1, 2)
@@ -300,7 +377,7 @@ mod tests {
         let oldest = action(r, "oldest", &[(&big, 3000)], 90);
         // The two sharing actions need about 6.3 KB if the shared blob is counted once (7.3 KB
         // if twice); the budget is 6.75 KB, so the oldest action goes.
-        let s = trim_to_budget(r, 7500, &HashSet::new());
+        let s = trim_to_budget(r, 7500, &HashSet::new(), EvictionPolicy::Lru);
         assert_eq!(s.kept_actions, 2, "{s:?}");
         assert!(has(r, EntryKind::AC, &one) && has(r, EntryKind::AC, &two));
         assert!(!has(r, EntryKind::AC, &oldest) && !has(r, EntryKind::CAS, &big));
@@ -313,7 +390,7 @@ mod tests {
         let o = blob(r, "o", 600, 10);
         let ghost = "e".repeat(64);
         let broken = action(r, "broken", &[(&o, 600), (&ghost, 50)], 1);
-        let s = trim_to_budget(r, 500, &HashSet::new());
+        let s = trim_to_budget(r, 500, &HashSet::new(), EvictionPolicy::Lru);
         assert!(!has(r, EntryKind::AC, &broken));
         assert_eq!(s.kept_actions, 0);
     }
@@ -359,7 +436,7 @@ mod tests {
         let k = format!("{:x}", Sha256::digest(b"dir"));
         write(r, EntryKind::AC, &k, &ar.encode_to_vec(), 5);
         let filler = blob(r, "filler", 2000, 50);
-        let s = trim_to_budget(r, 1500, &HashSet::new());
+        let s = trim_to_budget(r, 1500, &HashSet::new(), EvictionPolicy::Lru);
         assert_eq!(s.kept_actions, 1, "{s:?}");
         assert!(
             has(r, EntryKind::CAS, &f1)
@@ -374,8 +451,120 @@ mod tests {
         let d = tempfile::TempDir::new().unwrap();
         let r = d.path();
         let keep = blob(r, "k", 2000, 50);
-        let s = trim_to_budget(r, 500, &HashSet::from([keep.clone()]));
+        let s = trim_to_budget(r, 500, &HashSet::from([keep.clone()]), EvictionPolicy::Lru);
         assert_eq!(s.dropped_blobs, 0);
         assert!(has(r, EntryKind::CAS, &keep));
+    }
+
+    /// Two actions of equal size, the older one an hour of compiling, the newer one a second.
+    fn expensive_old_and_cheap_new(r: &Path) -> (String, String, String, String) {
+        let (o1, n1) = (blob(r, "old1", 900, 90), blob(r, "new1", 900, 10));
+        let old = costly_action(r, "old", &[(&o1, 900)], 90, 3600);
+        let new = costly_action(r, "new", &[(&n1, 900)], 10, 1);
+        (old, o1, new, n1)
+    }
+
+    #[test]
+    fn value_keeps_the_expensive_old_action_and_drops_the_cheap_new_one() {
+        let d = tempfile::TempDir::new().unwrap();
+        let r = d.path();
+        let (old, o1, new, n1) = expensive_old_and_cheap_new(r);
+        // Room for one action (about 900 bytes of 1170), not two.
+        let s = trim_to_budget(r, 1300, &HashSet::new(), EvictionPolicy::Value);
+        assert_eq!((s.kept_actions, s.dropped_actions), (1, 1), "{s:?}");
+        assert!(has(r, EntryKind::AC, &old) && has(r, EntryKind::CAS, &o1));
+        assert!(!has(r, EntryKind::AC, &new) && !has(r, EntryKind::CAS, &n1));
+    }
+
+    #[test]
+    fn lru_still_keeps_the_newest_whatever_it_cost() {
+        let d = tempfile::TempDir::new().unwrap();
+        let r = d.path();
+        let (old, _, new, _) = expensive_old_and_cheap_new(r);
+        trim_to_budget(r, 1300, &HashSet::new(), EvictionPolicy::Lru);
+        assert!(has(r, EntryKind::AC, &new) && !has(r, EntryKind::AC, &old));
+    }
+
+    #[test]
+    fn value_without_costs_keeps_the_newest_like_lru() {
+        let d = tempfile::TempDir::new().unwrap();
+        let r = d.path();
+        let (o1, n1) = (blob(r, "old1", 900, 90), blob(r, "new1", 900, 10));
+        let old = action(r, "old", &[(&o1, 900)], 90);
+        let new = action(r, "new", &[(&n1, 900)], 10);
+        trim_to_budget(r, 1300, &HashSet::new(), EvictionPolicy::Value);
+        assert!(has(r, EntryKind::AC, &new) && !has(r, EntryKind::AC, &old));
+    }
+
+    #[test]
+    fn value_never_keeps_an_action_result_without_all_its_outputs() {
+        let d = tempfile::TempDir::new().unwrap();
+        let r = d.path();
+        let mut acs = Vec::new();
+        for i in 0..30u64 {
+            // Every third action shares a blob with the previous one.
+            let shared = blob(r, &format!("shared{}", i / 3), 200, 100 - i);
+            let own = blob(r, &format!("own{i}"), 100 + 40 * (i % 5) as usize, 100 - i);
+            let outs = [
+                (shared.as_str(), 200),
+                (own.as_str(), 100 + 40 * (i % 5) as i64),
+            ];
+            acs.push((
+                costly_action(r, &format!("a{i}"), &outs, 100 - i, 1 + i * 7 % 13),
+                shared,
+                own,
+            ));
+        }
+        let s = trim_to_budget(r, 3000, &HashSet::new(), EvictionPolicy::Value);
+        assert!(s.kept_actions > 0 && s.dropped_actions > 0, "{s:?}");
+        let (mut kept, mut bytes) = (0, 0);
+        for (ac, shared, own) in &acs {
+            if has(r, EntryKind::AC, ac) {
+                kept += 1;
+                assert!(has(r, EntryKind::CAS, shared) && has(r, EntryKind::CAS, own));
+            }
+        }
+        for kind in [EntryKind::AC, EntryKind::CAS] {
+            bytes += list(r, kind).iter().map(|e| e.size).sum::<u64>();
+        }
+        assert_eq!(kept, s.kept_actions);
+        assert!(bytes <= 3000, "store is {bytes} bytes");
+    }
+
+    #[test]
+    fn value_pays_for_a_shared_blob_once() {
+        let d = tempfile::TempDir::new().unwrap();
+        let r = d.path();
+        let (shared, a, b) = (
+            blob(r, "s", 4000, 5),
+            blob(r, "a", 1000, 5),
+            blob(r, "b", 1000, 5),
+        );
+        let one = costly_action(r, "one", &[(&shared, 4000), (&a, 1000)], 20, 100);
+        let big = blob(r, "big", 3000, 5);
+        let oldest = costly_action(r, "oldest", &[(&big, 3000)], 90, 1);
+        let two = costly_action(r, "two", &[(&shared, 4000), (&b, 1000)], 10, 100);
+        let s = trim_to_budget(r, 7500, &HashSet::new(), EvictionPolicy::Value);
+        assert_eq!(s.kept_actions, 2, "{s:?}");
+        assert!(has(r, EntryKind::AC, &one) && has(r, EntryKind::AC, &two));
+        assert!(!has(r, EntryKind::AC, &oldest) && !has(r, EntryKind::CAS, &big));
+    }
+
+    #[test]
+    fn value_never_deletes_a_protected_blob_and_still_drops_unreadable_actions() {
+        let d = tempfile::TempDir::new().unwrap();
+        let r = d.path();
+        let keep = blob(r, "k", 2000, 50);
+        let o = blob(r, "o", 600, 10);
+        let broken = action(r, "broken", &[(&o, 600), (&"e".repeat(64), 50)], 1);
+        let s = trim_to_budget(
+            r,
+            500,
+            &HashSet::from([keep.clone()]),
+            EvictionPolicy::Value,
+        );
+        assert!(has(r, EntryKind::CAS, &keep));
+        assert!(!has(r, EntryKind::AC, &broken));
+        assert_eq!(s.kept_actions, 0);
     }
 }

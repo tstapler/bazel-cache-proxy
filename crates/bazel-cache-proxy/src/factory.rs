@@ -10,9 +10,13 @@ pub fn build_backend(
         match cfg {
             BackendConfig::Disk(c) => {
                 use bazel_cache_proxy_disk::DiskBackend;
-                let backend = DiskBackend::new(c.root.clone(), c.max_size_bytes.as_u64())
-                    .await
-                    .expect("failed to create disk backend");
+                let backend = DiskBackend::with_policy(
+                    c.root.clone(),
+                    c.max_size_bytes.as_u64(),
+                    c.eviction_policy,
+                )
+                .await
+                .expect("failed to create disk backend");
                 Arc::new(backend) as Arc<dyn StorageBackend>
             }
             BackendConfig::S3(c) => {
@@ -78,6 +82,7 @@ async fn build_gha(
         prefix: c.prefix.clone(),
         root: root.clone(),
         max_local_bytes: c.max_local_bytes.as_u64(),
+        eviction_policy: c.eviction_policy,
         max_pack_bytes: c.max_pack_bytes.as_u64(),
         max_blob_bytes: c.max_blob_bytes.as_u64(),
         max_packs: c.max_packs,
@@ -96,9 +101,10 @@ async fn build_gha(
         }
         Err(e) => {
             tracing::warn!("{e}; serving a local-only disk cache (nothing will be persisted)");
-            let backend = DiskBackend::new(root, c.max_local_bytes.as_u64())
-                .await
-                .expect("failed to create disk backend");
+            let backend =
+                DiskBackend::with_policy(root, c.max_local_bytes.as_u64(), c.eviction_policy)
+                    .await
+                    .expect("failed to create disk backend");
             Arc::new(backend)
         }
     }

@@ -13,7 +13,7 @@ use bazel_cache_proxy_core::{
     proto::reapi::{ActionResult, Digest as CasDigest},
 };
 use prost::Message;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use tracing::{info, warn};
 
@@ -44,7 +44,6 @@ pub(crate) fn sweep(root: &Path) -> HashSet<String> {
 }
 
 fn unreachable_cas(root: &Path) -> Option<Vec<String>> {
-    let mut trees = HashMap::new();
     let mut reachable: HashSet<String> = HashSet::new();
     let acs = list(root, EntryKind::AC);
     if acs.is_empty() {
@@ -67,12 +66,12 @@ fn unreachable_cas(root: &Path) -> Option<Vec<String>> {
         let traced = ActionResult::decode(bytes.as_slice())
             .ok()
             .filter(|r| !r.output_directories.iter().any(has_root_directory))
-            .and_then(|_| referenced(root, &bytes, &mut trees));
+            .and_then(|_| referenced(root, &bytes));
         let Some(refs) = traced else {
             info!(ac = %ac.hash, "sweep skipped: an action result cannot be traced to its blobs");
             return None;
         };
-        reachable.extend(refs);
+        reachable.extend(refs.refs.into_iter().map(|(h, _)| h));
     }
     Some(
         list(root, EntryKind::CAS)

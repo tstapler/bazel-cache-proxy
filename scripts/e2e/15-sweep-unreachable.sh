@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Scenario 14: opening after a restore drops CAS blobs that no action result reaches (mark and sweep),
+# Scenario 15: opening after a restore drops CAS blobs that no action result reaches (mark and sweep),
 # keeps everything an action result reaches (output file, stdout, output tree file) and anything
 # written this run whose action result may still be on its way; the rewrite leaves swept blobs out. No Bazel needed.
 . "$(dirname "$0")/lib.sh"
-e2e_init 14-sweep-unreachable
+e2e_init 15-sweep-unreachable
 BLOB=200000
 PACK='max_pack_bytes = "4 MiB"'
 
