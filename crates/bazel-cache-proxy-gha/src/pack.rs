@@ -106,7 +106,22 @@ pub struct PackConfig {
     pub flush_deadline: std::time::Duration,
     /// Unique per workflow run attempt; becomes part of every key written.
     pub run_id: String,
+    /// zstd level for packs written from now on (1-22). Packs already published, at any level,
+    /// are read as before.
+    pub compression_level: i32,
+    /// log2 of the zstd window (long-distance matching) for new packs; 0 keeps zstd's default
+    /// for the level. At most [`MAX_WINDOW_LOG`], the largest window every release can read.
+    pub compression_window_log: u32,
 }
+
+/// zstd decoders accept windows up to 2^27 bytes (128 MiB) unless told otherwise, so a pack
+/// within that is readable by releases that do not know this setting.
+pub const MAX_WINDOW_LOG: u32 = 27;
+/// Level 3 (no long window) was the only setting before these were configurable. On a sample of
+/// Go and Bazel outputs, 9 with a 2^27 window gives packs 17% smaller for about 3x the compress
+/// time, and the same decompress time (see docs/reference/configuration.md).
+pub const DEFAULT_COMPRESSION_LEVEL: i32 = 9;
+pub const DEFAULT_COMPRESSION_WINDOW_LOG: u32 = MAX_WINDOW_LOG;
 
 impl PackConfig {
     fn validate(&self) -> Result<(), CacheError> {
@@ -127,6 +142,18 @@ impl PackConfig {
                  200 uploads/minute budget)"
                     .into(),
             ));
+        }
+        if !(1..=22).contains(&self.compression_level) {
+            return Err(CacheError::Configuration(
+                "compression_level must be 1..=22".into(),
+            ));
+        }
+        if self.compression_window_log != 0
+            && !(10..=MAX_WINDOW_LOG).contains(&self.compression_window_log)
+        {
+            return Err(CacheError::Configuration(format!(
+                "compression_window_log must be 0 (default) or 10..={MAX_WINDOW_LOG}"
+            )));
         }
         if self.max_blob_bytes > MAX_BLOB_BYTES_CAP {
             return Err(CacheError::Configuration(format!(
@@ -797,10 +824,15 @@ fn build_pack(
     root: &Path,
     blobs: &[(EntryKind, String)],
     out: &Path,
+    compression: (i32, u32),
 ) -> std::io::Result<(u64, u64)> {
     use std::io::Write;
     let sink = std::io::BufWriter::new(std::fs::File::create(out)?);
-    let mut encoder = zstd::stream::write::Encoder::new(sink, 3)?;
+    let mut encoder = zstd::stream::write::Encoder::new(sink, compression.0)?;
+    if compression.1 != 0 {
+        encoder.long_distance_matching(true)?;
+        encoder.window_log(compression.1)?;
+    }
     // Detects a bit flip anywhere in the compressed stream; the decoder verifies it.
     encoder.include_checksum(true)?;
     let mut builder = tar::Builder::new(encoder);
@@ -2005,12 +2037,13 @@ impl PackBackend {
         chunk: &Blobs,
     ) -> Result<Option<(PackRef, u64)>, CacheError> {
         let tmp = TempFile::new(&self.cfg.root).map_err(|e| CacheError::Io(e.to_string()))?;
+        let comp = (self.cfg.compression_level, self.cfg.compression_window_log);
         let (r, listed, out) = (
             self.cfg.root.clone(),
             chunk.clone(),
             tmp.path().to_path_buf(),
         );
-        let (len, blobs) = tokio::task::spawn_blocking(move || build_pack(&r, &listed, &out))
+        let (len, blobs) = tokio::task::spawn_blocking(move || build_pack(&r, &listed, &out, comp))
             .await
             .map_err(|e| CacheError::Internal(e.to_string()))?
             .map_err(|e| CacheError::Io(e.to_string()))?;
@@ -2517,6 +2550,8 @@ mod tests {
             sweep_unreachable: false,
             flush_deadline: std::time::Duration::ZERO,
             run_id: run.into(),
+            compression_level: 3,
+            compression_window_log: 0,
         }
     }
 
@@ -2942,7 +2977,8 @@ mod tests {
         std::fs::create_dir_all(d.path().join("CAS")).unwrap();
         std::fs::write(d.path().join("CAS").join(&hash), &body).unwrap();
         let out = d.path().join("pack");
-        let (len, n) = build_pack(d.path(), &[(EntryKind::CAS, hash.clone())], &out).unwrap();
+        let (len, n) =
+            build_pack(d.path(), &[(EntryKind::CAS, hash.clone())], &out, (3, 0)).unwrap();
         assert_eq!((n, len), (1, std::fs::metadata(&out).unwrap().len()));
         let dest = TempDir::new().unwrap();
         unpack_file(dest.path(), &out).unwrap();
@@ -4656,6 +4692,91 @@ mod tests {
         assert!(read(&b, EntryKind::CAS, &orphan).await.is_some());
     }
 
+    // ---- compression settings ----
+
+    /// Compressible but not trivial: repeated records with a counter.
+    fn compressible(n: usize) -> Vec<u8> {
+        (0..n)
+            .flat_map(|i| format!("record {i:08} some repeated text\n").into_bytes())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn packs_written_at_any_setting_restore_under_any_other() {
+        let data = compressible(20_000);
+        for (write, reader) in [
+            ((3, 0), (19, 27)),
+            ((19, 27), (3, 0)),
+            ((9, 0), (3, 0)),
+            ((15, 20), (1, 0)),
+        ] {
+            let t = Arc::new(FakeTransport::default());
+            let (d1, d2) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let mut c = cfg(&d1, "1-1");
+            (c.compression_level, c.compression_window_log) = write;
+            let a = PackBackend::open(c, t.clone()).await.unwrap();
+            let h = put(&a, EntryKind::CAS, &data).await;
+            put(&a, EntryKind::AC, &ac_body("r")).await;
+            a.flush().await.unwrap();
+            let mut c = cfg(&d2, "2-1");
+            (c.compression_level, c.compression_window_log) = reader;
+            let b = PackBackend::open(c, t.clone()).await.unwrap();
+            assert_eq!(
+                read(&b, EntryKind::CAS, &h).await.unwrap(),
+                data,
+                "{write:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pack_from_before_the_setting_unpacks() {
+        // `tar_zst` builds what releases before `compression_level` wrote: no window, no long mode.
+        let old = tar_zst(&[(&format!("cas/{:x}", Sha256::digest(b"x")), b"x")]);
+        let d = TempDir::new().unwrap();
+        let f = d.path().join("p");
+        std::fs::write(&f, old).unwrap();
+        assert_eq!(unpack_file(d.path(), &f).ok().unwrap().written.len(), 1);
+    }
+
+    #[test]
+    fn a_pack_built_with_a_long_window_unpacks_with_the_default_decoder() {
+        let d = TempDir::new().unwrap();
+        let data = compressible(60_000);
+        let h = format!("{:x}", Sha256::digest(&data));
+        let dir = d.path().join(EntryKind::CAS.path_segment());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(&h), &data).unwrap();
+        let out = d.path().join("pack");
+        build_pack(
+            d.path(),
+            &[(EntryKind::CAS, h.clone())],
+            &out,
+            (19, MAX_WINDOW_LOG),
+        )
+        .unwrap();
+        let d2 = TempDir::new().unwrap();
+        assert_eq!(unpack_file(d2.path(), &out).ok().unwrap().written.len(), 1);
+        assert_eq!(
+            std::fs::read(d2.path().join(EntryKind::CAS.path_segment()).join(&h)).unwrap(),
+            data
+        );
+    }
+
+    #[tokio::test]
+    async fn out_of_range_compression_settings_are_rejected() {
+        for (level, win) in [(0, 0), (23, 0), (3, 9), (3, 28)] {
+            let d = TempDir::new().unwrap();
+            let mut c = cfg(&d, "1-1");
+            (c.compression_level, c.compression_window_log) = (level, win);
+            let err = PackBackend::open(c, Arc::new(FakeTransport::default())).await;
+            assert!(
+                matches!(err, Err(CacheError::Configuration(_))),
+                "{level} {win}"
+            );
+        }
+    }
+
     // ---- publish timing and errors ----
 
     #[tokio::test(start_paused = true)]
@@ -5219,7 +5340,7 @@ mod tests {
         std::fs::create_dir_all(d.path().join("AC")).unwrap();
         std::fs::write(d.path().join("AC").join(&h), &ac).unwrap();
         let out = d.path().join("pack");
-        build_pack(d.path(), &[(EntryKind::AC, h.clone())], &out).unwrap();
+        build_pack(d.path(), &[(EntryKind::AC, h.clone())], &out, (3, 0)).unwrap();
         let mut bytes = std::fs::read(&out).unwrap();
         let mid = bytes.len() / 2;
         bytes[mid] ^= 0x01;

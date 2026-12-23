@@ -85,7 +85,7 @@ and signed storage URLs are never logged. See [SECURITY.md](SECURITY.md).
   packs (they become garbage until evicted). Give concurrent jobs (matrix legs) distinct
   `prefix` values, or let only one of them upload.
 - Memory and disk: packs are streamed (tar, zstd, 32 MiB upload blocks, four in flight), so memory
-  does not grow with `max_pack_bytes` or `max_blob_bytes`. Peak scratch disk under `<root>/.pack-tmp`: one pack being built on flush (plus the store
+  does not grow with `max_pack_bytes` or `max_blob_bytes`, but the default zstd window (`compression_window_log = 27`) costs about 128 MiB per decoder (up to four at once on restore) and at least that per compressor; set `compression_window_log = 0` on a small runner. Peak scratch disk under `<root>/.pack-tmp`: one pack being built on flush (plus the store
   itself), and on restore up to four downloaded packs, at most about 1 GiB of compressed pack
   size in flight (one pack is always allowed, so a 2 GiB blob alone can use a few GiB). With
   `max_blob_bytes` near 2 GiB on a ~14 GB runner, budget the store plus roughly 2 to 3 packs. A blob larger than `max_pack_bytes`

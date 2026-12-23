@@ -108,6 +108,13 @@ pub struct GhaConfig {
     /// Publish new blobs on flush. `BAZEL_CACHE_PROXY_UPLOAD=false` overrides to false.
     #[serde(default = "default_true")]
     pub upload: bool,
+    /// zstd level for newly written packs (1-22). Existing packs are read whatever their level.
+    #[serde(default = "default_gha_compression_level")]
+    pub compression_level: i32,
+    /// log2 of the zstd window for newly written packs: 0 keeps the level's default, otherwise
+    /// 10 to 27 with long-distance matching (a window within 27 stays readable by older releases).
+    #[serde(default = "default_gha_compression_window_log")]
+    pub compression_window_log: u32,
     /// On a rewrite, drop restored CAS blobs that no action result reaches.
     #[serde(default = "default_true")]
     pub sweep_unreachable: bool,
@@ -138,6 +145,19 @@ impl GhaConfig {
             return Err(format!(
                 "gha max_packs = {} must be at least 2 (one pack for blobs, one for action results)",
                 self.max_packs
+            ));
+        }
+        if !(1..=22).contains(&self.compression_level) {
+            return Err(format!(
+                "gha compression_level = {} must be between 1 and 22",
+                self.compression_level
+            ));
+        }
+        let w = self.compression_window_log;
+        if w != 0 && !(10..=bazel_cache_proxy_gha::pack::MAX_WINDOW_LOG).contains(&w) {
+            return Err(format!(
+                "gha compression_window_log = {w} must be 0 or between 10 and {}",
+                bazel_cache_proxy_gha::pack::MAX_WINDOW_LOG
             ));
         }
         if shutdown_timeout_secs <= FLUSH_DEADLINE_MARGIN_SECS {
@@ -184,6 +204,12 @@ fn default_gha_local_max() -> ByteSize {
 }
 fn default_gha_pack_size() -> ByteSize {
     ByteSize::mib(200)
+}
+fn default_gha_compression_level() -> i32 {
+    bazel_cache_proxy_gha::pack::DEFAULT_COMPRESSION_LEVEL
+}
+fn default_gha_compression_window_log() -> u32 {
+    bazel_cache_proxy_gha::pack::DEFAULT_COMPRESSION_WINDOW_LOG
 }
 fn default_gha_max_packs() -> usize {
     24
@@ -328,6 +354,36 @@ type = "gha"
 "#;
         let config: Config = toml::from_str(toml).unwrap();
         assert!(matches!(config.backend, BackendConfig::Gha(_)));
+    }
+
+    #[test]
+    fn out_of_range_gha_compression_settings_fail_validation() {
+        for extra in [
+            "compression_level = 0",
+            "compression_level = 23",
+            "compression_window_log = 28",
+            "compression_window_log = 5",
+        ] {
+            let c: Config =
+                toml::from_str(&format!("[backend]\ntype = \"gha\"\n{extra}\n")).unwrap();
+            assert!(
+                c.backend.validate(c.shutdown_flush_timeout_secs).is_err(),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn gha_compression_defaults_to_9_with_a_2_pow_27_window_and_is_configurable() {
+        let gha = |t: &str| match toml::from_str::<Config>(t).unwrap().backend {
+            BackendConfig::Gha(g) => (g.compression_level, g.compression_window_log),
+            _ => panic!("not gha"),
+        };
+        assert_eq!(gha("[backend]\ntype = \"gha\"\n"), (9, 27));
+        assert_eq!(
+            gha("[backend]\ntype = \"gha\"\ncompression_level = 3\ncompression_window_log = 0\n"),
+            (3, 0)
+        );
     }
 
     #[test]
