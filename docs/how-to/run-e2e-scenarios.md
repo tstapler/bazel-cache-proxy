@@ -45,6 +45,7 @@ circuit breaker `failure` with threshold 10 over 60 s, `--remote_download_toplev
 | `10-visibility-lag` | The service answers a miss for a just-finalized pack for six lookups (`lookup_lag` fault), past the old five-probe window: the flush waits it out (up to about 7.85 s per pack, within the shared 15 s budget), is not partial, and every blob is served after a restore. No Bazel. |
 | `11-incomplete-rewrite` | Four runs leave four half-full packs; a fifth must rewrite the cache (4 + 3 packs > `max_packs`) and loses one pack of the rewrite. The old chain stays whole: every blob and action result of runs 1-4 is still served after a restore (the flush used to drop the oldest packs to fit the incomplete rewrite, losing 2 of 4 blobs). No Bazel. |
 | `12-staggered-visibility` | The service serves each pack only 4 s after it was finalized (`visible_after_ms` fault) and eight packs are saved in well under that: the flush verifies after all saves, so it is not partial and every blob is served after a restore. No Bazel. |
+| `13-restore-over-limit` | The restored cache (24 MB) is larger than `max_local_bytes` (10 MiB), as when stapler-squad's 11.6 GB cold set met an 8 GiB limit and the hit rate fell to 0.0: the store shrinks by whole actions, so about 10 or more of 40 action results are still served and every served one has all its outputs. No Bazel. |
 
 ## CI
 

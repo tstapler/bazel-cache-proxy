@@ -57,7 +57,7 @@ const EXISTING_PACK_BACKOFF_MS: [u64; 5] = [0, 100, 250, 500, 1000];
 /// service that has lost entries cannot stall shutdown; the cutoff bounds it further.
 const VISIBILITY_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
 /// Tree blobs above this are not read to vet an action result; it is not persisted.
-const TREE_READ_CAP: u64 = 64 << 20;
+pub(crate) const TREE_READ_CAP: u64 = 64 << 20;
 /// A deferred action result is retried this many flushes, then forgotten.
 const MAX_DEFERRED_FLUSHES: u32 = 3;
 /// Fresh-key attempts after the service reports a key as already existing.
@@ -325,6 +325,15 @@ impl PackBackend {
                 state.restore_unsafe = true;
             }
         }
+        // The packs were unpacked beside the LRU, so the store may exceed its limit; shrink it by
+        // whole actions rather than let eviction pick blobs one at a time.
+        {
+            let (root, max) = (cfg.root.clone(), cfg.max_local_bytes);
+            let protect: HashSet<String> = state.new_blobs.iter().map(|b| b.1.clone()).collect();
+            tokio::task::spawn_blocking(move || crate::trim::trim_to_budget(&root, max, &protect))
+                .await
+                .map_err(|e| CacheError::Internal(e.to_string()))?;
+        }
         let local = DiskBackend::new(cfg.root.clone(), cfg.max_local_bytes).await?;
         Ok(Self {
             local,
@@ -398,6 +407,9 @@ impl PackBackend {
         // Downloads run in spawned tasks ahead of the unpacker, which applies packs in manifest
         // order (oldest first, so a later AC rewrite wins). The window is bounded by count and
         // by pack size so scratch disk stays small; nothing is held in memory.
+        let restore_epoch = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(manifest.packs.len() as u64 + 1);
+        let mut unpacked = 0u64;
         let mut todo = manifest.packs.iter().cloned().peekable();
         let mut pending: VecDeque<(PackRef, AbortOnDrop<FetchResult>)> = VecDeque::new();
         loop {
@@ -414,9 +426,24 @@ impl PackBackend {
             match fetched {
                 Ok(Some(tmp)) => {
                     let root = cfg.root.clone();
-                    let n = tokio::task::spawn_blocking(move || unpack_file(&root, tmp.path()))
-                        .await
-                        .map_err(|e| CacheError::Internal(e.to_string()))?;
+                    // Packs apply oldest first; stamp their files in that order so the store
+                    // keeps a recency (the unpack time would be the same for all of them).
+                    let stamp = restore_epoch + std::time::Duration::from_secs(unpacked);
+                    unpacked += 1;
+                    let n = tokio::task::spawn_blocking(move || {
+                        let stats = unpack_file(&root, tmp.path())?;
+                        for (k, h) in &stats.written {
+                            if let Ok(f) = std::fs::File::options()
+                                .write(true)
+                                .open(root.join(k.path_segment()).join(h))
+                            {
+                                let _ = f.set_modified(stamp);
+                            }
+                        }
+                        Ok(stats)
+                    })
+                    .await
+                    .map_err(|e| CacheError::Internal(e.to_string()))?;
                     match n {
                         Ok(stats) => {
                             r.blobs += stats.written.len() as u64;
@@ -529,7 +556,7 @@ fn classify_manifest(entry: RestoredEntry) -> Newest {
     }
 }
 
-fn is_hash(s: &str) -> bool {
+pub(crate) fn is_hash(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -856,11 +883,11 @@ enum AcVerdict {
 /// The REAPI `Tree` message (not part of the vendored proto subset): an output directory's
 /// root `Directory` plus every nested one; all file digests live in these.
 #[derive(Clone, PartialEq, prost::Message)]
-struct Tree {
+pub(crate) struct Tree {
     #[prost(message, optional, tag = "1")]
-    root: Option<bazel_cache_proxy_core::proto::reapi::Directory>,
+    pub(crate) root: Option<bazel_cache_proxy_core::proto::reapi::Directory>,
     #[prost(message, repeated, tag = "2")]
-    children: Vec<bazel_cache_proxy_core::proto::reapi::Directory>,
+    pub(crate) children: Vec<bazel_cache_proxy_core::proto::reapi::Directory>,
 }
 
 /// Decides which action results may be persisted, from what is on local disk and what the
@@ -3535,10 +3562,11 @@ mod tests {
         let _ = b
             .flush_by(Some(start + std::time::Duration::from_secs(10)))
             .await;
+        let e = start.elapsed();
         assert!(
-            start.elapsed() <= std::time::Duration::from_millis(7600),
-            "{:?}",
-            start.elapsed()
+            e >= std::time::Duration::from_millis(7400)
+                && e <= std::time::Duration::from_millis(7600),
+            "{e:?}"
         );
     }
 
@@ -3617,6 +3645,28 @@ mod tests {
             (5, 3),
             "{:?}",
             r.warnings
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn three_packs_failing_verification_in_a_row_stop_the_action_result_upload() {
+        let t = Arc::new(FakeTransport {
+            never_visible: Some(|k| ["-f1-0", "-f1-1", "-f1-2"].iter().any(|s| k.ends_with(s))),
+            ..Default::default()
+        });
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        put_with_acs(&b, &d, 1, 4, false).await;
+        // Saved packs are verified after all saves, so nothing is halted until the verdicts are in;
+        // three misses in a row then keep the next (limited) pack from being tried at all.
+        let e = b.flush().await.unwrap_err().to_string();
+        assert!(e.contains("3 packs failed in a row"), "{e}");
+        let tried: Vec<String> = t.attempts.lock().unwrap().clone();
+        assert!(
+            !tried
+                .iter()
+                .any(|k| k.ends_with("-f1-3") || k.contains("f1a-")),
+            "{tried:?}"
         );
     }
 
@@ -4708,6 +4758,62 @@ mod tests {
         let ac = put_raw(&b, EntryKind::AC, "a", action_result(&[(&h, 6)])).await;
         b.flush().await.unwrap();
         assert!(survives(&t, EntryKind::AC, &ac).await);
+    }
+
+    /// 100 actions of two 2 KiB outputs each, published by one run. Returns their AC keys.
+    async fn publish_hundred_actions(t: &Arc<FakeTransport>) -> Vec<String> {
+        let d = TempDir::new().unwrap();
+        let a = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        let mut acs = Vec::new();
+        for i in 0..100 {
+            let o1 = put(
+                &a,
+                EntryKind::CAS,
+                format!("out1-{i}").repeat(300).as_bytes(),
+            )
+            .await;
+            let o2 = put(
+                &a,
+                EntryKind::CAS,
+                format!("out2-{i}").repeat(300).as_bytes(),
+            )
+            .await;
+            let n = format!("out1-{i}").len() as i64 * 300;
+            let ac = action_result(&[(&o1, n), (&o2, n)]);
+            acs.push(put_raw(&a, EntryKind::AC, &format!("action-{i}"), ac).await);
+        }
+        a.flush().await.unwrap();
+        acs
+    }
+
+    #[tokio::test]
+    async fn a_restore_larger_than_the_local_limit_keeps_whole_actions_instead_of_collapsing() {
+        let t = Arc::new(FakeTransport::default());
+        let acs = publish_hundred_actions(&t).await;
+        // The cold set is about 100 * 4 KiB; the local store holds about 60% of it.
+        let d = TempDir::new().unwrap();
+        let mut c = cfg(&d, "2-1");
+        c.max_local_bytes = 240 << 10;
+        let b = PackBackend::open(c, t.clone()).await.unwrap();
+        // Ordinary traffic after the restore must not evict the restored action results first.
+        for i in 0..5 {
+            put(
+                &b,
+                EntryKind::CAS,
+                format!("fresh-{i}").repeat(100).as_bytes(),
+            )
+            .await;
+        }
+        let mut served = 0;
+        for ac in &acs {
+            if read(&b, EntryKind::AC, ac).await.is_some() {
+                served += 1;
+            }
+        }
+        assert!(
+            served >= 40,
+            "only {served} of 100 action results served after a partial restore"
+        );
     }
 
     /// Runs a peer's whole flush right after the `n`-th manifest lookup returns (with the

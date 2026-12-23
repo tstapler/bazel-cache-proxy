@@ -9,6 +9,7 @@
 pub mod client;
 pub mod pack;
 pub mod transport;
+mod trim;
 
 pub use client::GhaClient;
 pub use pack::{PackBackend, PackConfig};
