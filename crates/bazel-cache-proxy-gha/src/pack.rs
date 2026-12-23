@@ -46,11 +46,13 @@ const RESTORE_WINDOW_BYTES: u64 = 1 << 30;
 const MAX_BLOB_BYTES_CAP: u64 = 2 << 30;
 /// Scratch directory under the cache root for packs being built or downloaded.
 const TMP_DIR: &str = ".pack-tmp";
-/// Waits before each visibility probe of a just-saved entry (the service can lag briefly).
-const VISIBILITY_BACKOFF_MS: [u64; 5] = [0, 100, 250, 500, 1000];
+/// Waits before each visibility probe of a just-saved entry. The service can lag several
+/// seconds between a finalized save and a lookup that finds it (stapler-squad run 51246328439
+/// lost a pack to a ~1.85s window), so the tail is long; the shared `Budget` still bounds it.
+const VISIBILITY_BACKOFF_MS: [u64; 8] = [0, 100, 250, 500, 1000, 2000, 4000, 8000];
 /// Total time one flush may spend waiting for packs to become visible, so a service that has
 /// lost entries cannot stall shutdown (each probe still happens once past the budget).
-const VISIBILITY_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+const VISIBILITY_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
 /// Tree blobs above this are not read to vet an action result; it is not persisted.
 const TREE_READ_CAP: u64 = 64 << 20;
 /// A deferred action result is retried this many flushes, then forgotten.
@@ -1389,6 +1391,12 @@ enum Visibility {
     Unknown,
 }
 
+fn not_visible(key: &str) -> CacheError {
+    CacheError::BackendUnavailable(format!(
+        "pack {key} was saved but is not visible; not publishing a manifest for it"
+    ))
+}
+
 /// Bounds the total time a flush spends waiting for entries to become visible.
 struct Budget(tokio::time::Instant);
 
@@ -1878,12 +1886,21 @@ impl PackBackend {
         if blobs == 0 {
             return Ok(None);
         }
-        let key = self.save_unique(key, Payload::File(tmp.path())).await?;
+        let mut key = self.save_unique(key, Payload::File(tmp.path())).await?;
         // The manifest must never name a pack the service does not serve back.
         if self.wait_visible(&key, budget).await == Visibility::No {
-            return Err(CacheError::BackendUnavailable(format!(
-                "pack {key} was saved but is not visible; not publishing a manifest for it"
-            )));
+            // Save once more under a fresh key rather than drop the pack, but only while the
+            // shared budget (and so the flush cutoff) still has time to confirm the new entry.
+            if budget.remaining().is_zero() {
+                return Err(not_visible(&key));
+            }
+            warn!(%key, "saved pack is not visible; saving it again under a fresh key");
+            key = self
+                .save_unique(&format!("{key}-r"), Payload::File(tmp.path()))
+                .await?;
+            if self.wait_visible(&key, budget).await == Visibility::No {
+                return Err(not_visible(&key));
+            }
         }
         Ok(Some((
             PackRef {
@@ -3333,6 +3350,100 @@ mod tests {
         let h = put(&b, EntryKind::CAS, b"x").await;
         assert_eq!(b.flush().await.unwrap().packs_uploaded, 1);
         assert!(survives(&t, EntryKind::CAS, &h).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lag_longer_than_the_old_window_is_waited_out_without_a_resave() {
+        let t = Arc::new(FakeTransport::default());
+        // The old schedule had five probes; six misses outlast it.
+        t.exists_misses
+            .store(6, std::sync::atomic::Ordering::SeqCst);
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        let h = put(&b, EntryKind::CAS, b"x").await;
+        let r = b.flush().await.unwrap();
+        assert_eq!((r.packs_uploaded, r.packs_failed), (1, 0));
+        assert_eq!(
+            t.attempts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|k| k.contains("-pack-"))
+                .count(),
+            1
+        );
+        assert!(survives(&t, EntryKind::CAS, &h).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pack_invisible_for_the_whole_window_is_saved_again_not_dropped() {
+        let t = Arc::new(FakeTransport::default());
+        t.exists_misses.store(
+            VISIBILITY_BACKOFF_MS.len(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        let h = put(&b, EntryKind::CAS, b"x").await;
+        let r = b.flush().await.unwrap();
+        assert_eq!((r.packs_uploaded, r.packs_failed), (1, 0));
+        assert!(!r.partial, "{:?}", r.warnings);
+        assert!(
+            pack_keys(&t).iter().any(|k| k.ends_with("-r")),
+            "{:?}",
+            pack_keys(&t)
+        );
+        let m = newest_manifest_of(&t);
+        assert!(m.packs.iter().all(|p| pack_keys(&t).contains(&p.key)));
+        assert!(survives(&t, EntryKind::CAS, &h).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pack_that_never_becomes_visible_is_saved_once_more_then_fails() {
+        let t = Arc::new(FakeTransport::default());
+        t.exists_misses
+            .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        put(&b, EntryKind::CAS, b"x").await;
+        let t0 = tokio::time::Instant::now();
+        let outcome = b.flush().await;
+        let packs = t
+            .attempts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.contains("-pack-"))
+            .count();
+        assert_eq!(packs, 2, "one save plus exactly one re-save");
+        assert!(t0.elapsed() <= VISIBILITY_BUDGET + std::time::Duration::from_secs(1));
+        assert!(outcome.is_err() || outcome.unwrap().packs_failed == 1);
+        assert!(!t
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(k, _)| k.contains("-manifest-")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_resave_starts_once_the_flush_cutoff_has_passed() {
+        let t = Arc::new(FakeTransport::default());
+        t.exists_misses
+            .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        put(&b, EntryKind::CAS, b"x").await;
+        let cutoff = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        let _ = b.flush_by(Some(cutoff)).await;
+        let packs = t
+            .attempts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.contains("-pack-"))
+            .count();
+        assert_eq!(packs, 1, "a re-save past the cutoff could not be confirmed");
     }
 
     // ---- action results ----
