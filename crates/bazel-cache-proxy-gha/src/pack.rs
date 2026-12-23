@@ -5135,7 +5135,7 @@ mod tests {
         c2.max_packs = 6;
         let b2 = PackBackend::open(c2, t.clone()).await.unwrap();
         let (new_blobs, _) = put_with_acs(&b2, &d2, 2, 2, true).await;
-        // The third-newest chunk holds one of the old blobs.
+        // Chunk 3 (the fourth newest) holds an old blob.
         *t.fail_saves.lock().unwrap() = Some(|k| k.contains("-f1-3"));
         let r = b2.flush().await.unwrap();
         assert!(r.partial && !r.compacted, "{r:?}");
