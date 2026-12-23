@@ -52,7 +52,9 @@ const TMP_DIR: &str = ".pack-tmp";
 const VISIBILITY_BACKOFF_MS: [u64; 8] = [0, 100, 250, 500, 1000, 2000, 4000, 8000];
 /// Total time one flush may spend waiting for packs to become visible, so a service that has
 /// lost entries cannot stall shutdown (each probe still happens once past the budget).
-const VISIBILITY_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
+const VISIBILITY_BUDGET: std::time::Duration = std::time::Duration::from_secs(25);
+/// A re-save needs at least this much budget left for its own visibility probes.
+const RESAVE_MIN_REMAINING: std::time::Duration = std::time::Duration::from_secs(3);
 /// Tree blobs above this are not read to vet an action result; it is not persisted.
 const TREE_READ_CAP: u64 = 64 << 20;
 /// A deferred action result is retried this many flushes, then forgotten.
@@ -1891,9 +1893,10 @@ impl PackBackend {
         if self.wait_visible(&key, budget).await == Visibility::No {
             // Save once more under a fresh key rather than drop the pack, but only while the
             // shared budget (and so the flush cutoff) still has time to confirm the new entry.
-            if budget.remaining().is_zero() {
+            if budget.remaining() < RESAVE_MIN_REMAINING {
                 return Err(not_visible(&key));
             }
+            // The first entry stays behind unreferenced and ages out with the cache's eviction.
             warn!(%key, "saved pack is not visible; saving it again under a fresh key");
             key = self
                 .save_unique(&format!("{key}-r"), Payload::File(tmp.path()))
@@ -3417,6 +3420,7 @@ mod tests {
             .count();
         assert_eq!(packs, 2, "one save plus exactly one re-save");
         assert!(t0.elapsed() <= VISIBILITY_BUDGET + std::time::Duration::from_secs(1));
+        assert!(outcome.is_err() || t.attempts.lock().unwrap().len() >= 2);
         assert!(outcome.is_err() || outcome.unwrap().packs_failed == 1);
         assert!(!t
             .entries
