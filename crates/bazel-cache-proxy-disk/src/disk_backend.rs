@@ -1232,6 +1232,25 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn outputs_uploaded_before_their_action_result_survive_pressure_from_dearer_actions()
+        {
+            let dir = TempDir::new().unwrap();
+            let b = DiskBackend::with_policy(dir.path().to_path_buf(), 3700, EvictionPolicy::Value)
+                .await
+                .unwrap();
+            let c = blob(&b, "c", 100).await;
+            action(&b, "cheap", &[(&c, 100)], 1).await;
+            for i in 0..3 {
+                let o = blob(&b, &format!("dear{i}"), 800).await;
+                action(&b, &format!("dear{i}"), &[(&o, 800)], 3600).await;
+            }
+            let (o1, o2) = (blob(&b, "up1", 700).await, blob(&b, "up2", 700).await);
+            let ac = action(&b, "new", &[(&o1, 700), (&o2, 700)], 3600).await;
+            assert!(has(&b, EntryKind::AC, &ac).await);
+            assert!(has(&b, EntryKind::CAS, &o1).await && has(&b, EntryKind::CAS, &o2).await);
+        }
+
+        #[tokio::test]
         async fn deleting_an_action_result_leaves_its_outputs_evictable_one_by_one() {
             let (b, _d) = store(EvictionPolicy::Value).await;
             let o1 = blob(&b, "one", 900).await;

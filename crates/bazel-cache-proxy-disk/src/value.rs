@@ -35,6 +35,9 @@ pub enum EvictionPolicy {
 const DENSITY_SHIFT: u32 = 20;
 /// Weight of a new sample in the running average density, as `1 / AVG_WEIGHT`.
 const AVG_WEIGHT: u64 = 16;
+/// A loose blob among the last this-many index insertions is spared from eviction when anything
+/// else can make room.
+const FRESH_BLOBS: u64 = 4096;
 
 /// REAPI `google.protobuf.Timestamp`.
 #[derive(Clone, PartialEq, Message)]
@@ -182,7 +185,10 @@ impl ActionInfo {
 
     /// Cost per MiB if every blob were this action's alone; `None` without a cost.
     pub fn standalone_density(&self, ac_size: u64) -> Option<u64> {
-        let bytes = ac_size + self.refs.iter().map(|r| r.1).sum::<u64>();
+        let bytes = self
+            .refs
+            .iter()
+            .fold(ac_size, |acc, r| acc.saturating_add(r.1));
         self.cost_micros.map(|c| density(c, bytes))
     }
 }
@@ -210,6 +216,9 @@ struct Blob {
     pinned: bool,
     /// Set while the blob is a loose unit of the order.
     rank: Option<(u64, u64)>,
+    /// Became loose because the action naming it was evicted: its rank is not its own value, so
+    /// evicting it must not raise the clock a second time.
+    cascade: bool,
 }
 
 struct Action {
@@ -271,6 +280,8 @@ impl ValueIndex {
         self.clock = self.clock.max(clock);
         self.avg = avg;
         self.have_avg = true;
+        // Whatever was seeded is old news, not a blob waiting for its action result.
+        self.seq += FRESH_BLOBS;
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -300,6 +311,7 @@ impl ValueIndex {
         if let Some(b) = self.blobs.get_mut(hash) {
             if b.present && b.refs == 0 && !b.pinned && b.rank.is_none() {
                 b.rank = Some(rank);
+                b.cascade = false;
                 self.order
                     .insert((rank.0, rank.1, Unit::Loose(hash.to_owned())));
             }
@@ -320,6 +332,7 @@ impl ValueIndex {
             refs: 0,
             pinned,
             rank: None,
+            cascade: false,
         });
         if b.present {
             self.bytes -= b.size;
@@ -342,6 +355,7 @@ impl ValueIndex {
                 refs: 0,
                 pinned: false,
                 rank: None,
+                cascade: false,
             });
             b.refs += 1;
             // A blob shared by n actions costs each of them 1/n of its size.
@@ -411,6 +425,9 @@ impl ValueIndex {
                 if b.present {
                     orphans.push(h.clone());
                     self.make_loose(&h);
+                    if let Some(b) = self.blobs.get_mut(&h) {
+                        b.cascade = evicted;
+                    }
                 } else {
                     self.blobs.remove(&h);
                 }
@@ -432,10 +449,8 @@ impl ValueIndex {
                 let Some(b) = self.blobs.get_mut(&key.1) else {
                     return;
                 };
-                if evicted {
-                    if let Some(r) = b.rank {
-                        self.clock = self.clock.max(r.0);
-                    }
+                if let (true, false, Some(r)) = (evicted, b.cascade, b.rank) {
+                    self.clock = self.clock.max(r.0);
                 }
                 self.unrank_blob(&key.1);
                 let Some(b) = self.blobs.get_mut(&key.1) else {
@@ -455,7 +470,15 @@ impl ValueIndex {
     /// The entries to drop, lowest value first, to free `need` bytes, never touching `keep`.
     /// `None` if everything else together would not free enough. Does not change the index.
     pub fn plan_evict(&self, need: u64, keep: &Key) -> Option<Vec<Key>> {
+        // Fresh loose blobs are usually outputs whose action result is about to arrive (Bazel
+        // uploads outputs first), so they are spared unless nothing else frees enough.
+        self.plan_evict_with(need, keep, true)
+            .or_else(|| self.plan_evict_with(need, keep, false))
+    }
+
+    fn plan_evict_with(&self, need: u64, keep: &Key, grace: bool) -> Option<Vec<Key>> {
         let (mut freed, mut keys) = (0u64, Vec::new());
+        let fresh_after = self.seq.saturating_sub(FRESH_BLOBS);
         let mut dropped: HashMap<&str, u32> = HashMap::new();
         let keep_blob = |h: &str| keep.0 == EntryKind::CAS && keep.1 == h;
         for (_, _, unit) in &self.order {
@@ -481,7 +504,8 @@ impl ValueIndex {
                     }
                 }
                 Unit::Loose(h) => {
-                    if keep_blob(h) {
+                    let fresh = self.blobs[h].rank.is_some_and(|r| r.1 > fresh_after);
+                    if keep_blob(h) || (grace && fresh) {
                         continue;
                     }
                     freed += self.blobs[h].size;
@@ -714,5 +738,37 @@ mod tests {
         assert_eq!(got.cost_micros, Some(3_000_000));
         r.output_files.push(file("not-a-hash".into(), 5));
         assert_eq!(ActionInfo::parse(&r.encode_to_vec(), &mut |_| None), None);
+    }
+
+    #[test]
+    fn fresh_loose_blobs_are_spared_while_anything_else_can_go() {
+        let mut ix = ValueIndex::new();
+        ix.insert_blob(&h(1), 100, false);
+        ix.insert_action(&h(101), 10, &info(&[(1, 100)], Some(1)));
+        ix.insert_blob(&h(2), 100, false); // output waiting for its action result
+        assert_eq!(ix.plan_evict(50, &cas(99)).unwrap(), vec![ac(101), cas(1)]);
+        // Nothing else to give: the fresh blob is taken rather than failing the put.
+        ix.forget(&ac(101), false);
+        ix.forget(&cas(1), false);
+        assert_eq!(ix.plan_evict(50, &cas(99)).unwrap(), vec![cas(2)]);
+    }
+
+    #[test]
+    fn a_plan_driven_eviction_raises_the_clock_like_evict_one() {
+        let build = || {
+            let mut ix = ValueIndex::new();
+            for n in 1..=2u8 {
+                ix.insert_blob(&h(n), 100, false);
+                ix.insert_action(&h(100 + n), 10, &info(&[(n, 100)], Some(5)));
+            }
+            ix
+        };
+        let mut a = build();
+        a.evict_one();
+        let mut b = build();
+        for k in b.plan_evict(1, &cas(99)).unwrap() {
+            b.forget(&k, true);
+        }
+        assert_eq!(a.clock, b.clock);
     }
 }
