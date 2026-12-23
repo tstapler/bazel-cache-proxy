@@ -113,8 +113,8 @@ fn tree_files(root: &Path, hash: &str) -> Option<Vec<String>> {
 
 /// If the store under `root` holds more than `max_bytes` (0 = unbounded), keeps complete actions
 /// newest first until about 90% of it is used and deletes the rest. Blobs no action names are
-/// kept only if room is left. Hashes in `protect` (blobs waiting for their first upload) are
-/// never deleted. An action result with an output that is not local is dropped.
+/// kept only if room is left. Blobs in `protect` (waiting for their first upload) are
+/// never deleted; action results are not protected, since one without its outputs is useless. An action result with an output that is not local is dropped.
 pub(crate) fn trim_to_budget(root: &Path, max_bytes: u64, protect: &HashSet<String>) -> TrimStats {
     let mut stats = TrimStats::default();
     let mut cas: HashMap<String, Entry> = list(root, EntryKind::CAS)
@@ -177,10 +177,7 @@ pub(crate) fn trim_to_budget(root: &Path, max_bytes: u64, protect: &HashSet<Stri
             false
         }
     };
-    for ac in acs
-        .iter()
-        .filter(|a| !keep_acs.contains(&a.hash) && !protect.contains(&a.hash))
-    {
+    for ac in acs.iter().filter(|a| !keep_acs.contains(&a.hash)) {
         remove(EntryKind::AC, &ac.hash);
     }
     for h in cas

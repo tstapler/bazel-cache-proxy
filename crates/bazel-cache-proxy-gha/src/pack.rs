@@ -409,6 +409,7 @@ impl PackBackend {
         // by pack size so scratch disk stays small; nothing is held in memory.
         let restore_epoch = std::time::SystemTime::now()
             - std::time::Duration::from_secs(manifest.packs.len() as u64 + 1);
+        let mut unpacked = 0u64;
         let mut todo = manifest.packs.iter().cloned().peekable();
         let mut pending: VecDeque<(PackRef, AbortOnDrop<FetchResult>)> = VecDeque::new();
         loop {
@@ -427,10 +428,8 @@ impl PackBackend {
                     let root = cfg.root.clone();
                     // Packs apply oldest first; stamp their files in that order so the store
                     // keeps a recency (the unpack time would be the same for all of them).
-                    let stamp = restore_epoch
-                        + std::time::Duration::from_secs(
-                            r.packs.len() as u64 + r.dropped.len() as u64,
-                        );
+                    let stamp = restore_epoch + std::time::Duration::from_secs(unpacked);
+                    unpacked += 1;
                     let n = tokio::task::spawn_blocking(move || {
                         let stats = unpack_file(&root, tmp.path())?;
                         for (k, h) in &stats.written {
