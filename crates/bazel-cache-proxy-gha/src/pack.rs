@@ -2074,9 +2074,7 @@ impl PackBackend {
                             .into(),
                     );
                     uploaded = Vec::new();
-                    // Nothing of this run was published: offer it all again next flush.
-                    requeue.extend(up.failed);
-                    requeue.extend(taken.iter().cloned());
+                    // Nothing of this run was published; rewrite_next re-lists local disk.
                 } else {
                     uploaded = up.uploaded;
                     persisted.extend(up.persisted);
