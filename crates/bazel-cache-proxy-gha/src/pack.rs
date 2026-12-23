@@ -50,8 +50,11 @@ const TMP_DIR: &str = ".pack-tmp";
 /// seconds between a finalized save and a lookup that finds it (stapler-squad run 51246328439
 /// lost a pack to a ~1.85s window), so the tail is long; the shared `Budget` still bounds it.
 const VISIBILITY_BACKOFF_MS: [u64; 8] = [0, 100, 250, 500, 1000, 2000, 4000, 8000];
+/// Probes of packs already published (restored or base chain): an evicted one is simply gone,
+/// so it gets the short wait and must not eat the budget that just-saved packs need.
+const EXISTING_PACK_BACKOFF_MS: [u64; 5] = [0, 100, 250, 500, 1000];
 /// Total time one flush may spend waiting for packs to become visible, so a service that has
-/// lost entries cannot stall shutdown (each probe still happens once past the budget).
+/// lost entries cannot stall shutdown (once it is spent only the immediate probe runs).
 const VISIBILITY_BUDGET: std::time::Duration = std::time::Duration::from_secs(25);
 /// A re-save needs at least this much budget left for its own visibility probes.
 const RESAVE_MIN_REMAINING: std::time::Duration = std::time::Duration::from_secs(3);
@@ -1494,7 +1497,12 @@ impl PackBackend {
     /// Polls with a short bounded backoff: a just-saved entry can be briefly not visible.
     /// A failing probe is `Unknown` at once, and the shared `budget` caps the total waiting.
     async fn wait_visible(&self, key: &str, budget: &Budget) -> Visibility {
-        for ms in VISIBILITY_BACKOFF_MS {
+        self.wait_visible_on(key, budget, &VISIBILITY_BACKOFF_MS)
+            .await
+    }
+
+    async fn wait_visible_on(&self, key: &str, budget: &Budget, schedule: &[u64]) -> Visibility {
+        for &ms in schedule {
             if ms > 0 {
                 let wait = std::time::Duration::from_millis(ms).min(budget.remaining());
                 if wait.is_zero() {
@@ -1523,7 +1531,11 @@ impl PackBackend {
     ) -> (Vec<PackRef>, Vec<String>) {
         let (mut live, mut gone) = (Vec::new(), Vec::new());
         for p in packs {
-            if self.wait_visible(&p.key, budget).await == Visibility::No {
+            if self
+                .wait_visible_on(&p.key, budget, &EXISTING_PACK_BACKOFF_MS)
+                .await
+                == Visibility::No
+            {
                 gone.push(p.key);
             } else {
                 live.push(p);
@@ -1918,7 +1930,9 @@ impl PackBackend {
             // re-save cut off by the shutdown timeout would lose the whole flush's manifest.
             let need = save_took * 2 + RESAVE_MIN_REMAINING;
             if budget.remaining() < RESAVE_MIN_REMAINING
-                || budget.until_cutoff().is_some_and(|c| c < need)
+                || budget
+                    .until_cutoff()
+                    .is_some_and(|c| c < need + CUTOFF_RESERVE)
             {
                 return Err(not_visible(&key));
             }
@@ -3511,6 +3525,50 @@ mod tests {
             1,
             "a 10s re-save does not fit in what is left"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn evicted_published_packs_get_the_short_wait_not_the_long_one() {
+        let t = Arc::new(FakeTransport::default());
+        let sd = TempDir::new().unwrap();
+        let s = PackBackend::open(cfg(&sd, "0-1"), t.clone()).await.unwrap();
+        for i in 0..4 {
+            put(&s, EntryKind::CAS, format!("seed{i}").as_bytes()).await;
+            s.flush().await.unwrap();
+        }
+        let d = TempDir::new().unwrap();
+        let a = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        t.entries
+            .lock()
+            .unwrap()
+            .retain(|(k, _)| !k.contains("-pack-0-1-"));
+        put(&a, EntryKind::CAS, b"new").await;
+        let t0 = tokio::time::Instant::now();
+        let r = a.flush().await.unwrap();
+        assert_eq!(r.packs_failed, 0, "{:?}", r.warnings);
+        // One evicted pack costs the 1.85s short schedule; the long one would be 15.85s.
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(8),
+            "{:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_re_save_leaves_the_cutoff_reserve_for_the_manifest() {
+        let t = Arc::new(FakeTransport {
+            save_delay: Some(std::time::Duration::from_secs(5)),
+            ..Default::default()
+        });
+        t.exists_misses
+            .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        put(&b, EntryKind::CAS, b"x").await;
+        // After the first save and wait, 39s remain: room for a 5s re-save, not for the reserve.
+        let cutoff = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let _ = b.flush_by(Some(cutoff)).await;
+        assert_eq!(pack_saves(&t), 1);
     }
 
     #[tokio::test(start_paused = true)]
