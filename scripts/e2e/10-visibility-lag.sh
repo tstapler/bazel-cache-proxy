@@ -50,4 +50,8 @@ assert_eq "$(jq -r '.packs_failed // 0' <<<"$FLUSH_JSON")" 0 "packs_failed"
 assert_eq "$(jq -r '.partial // false' <<<"$FLUSH_JSON")" false "flush is not partial"
 assert_eq "$(fake_keys | grep -c -- '-pack-.*-r$' || true)" 1 "packs saved a second time"
 proxy_stop b
+# The manifest must name the re-saved pack: with the abandoned first entry gone, blobs still restore.
+first=$(fake_keys | grep -- '-pack-' | grep -v -- '-r$')
+curl -fsS -X DELETE "http://$FAKE_ADDR/_fake/entries?key=$first" >/dev/null
+assert_eq "$(fake_keys | grep -c -- '-pack-.*-r$' || true)" 1 "the re-saved pack is still stored"
 assert_eq "$(restored_blobs)" 3 "10b: blobs served after the re-saved flush"

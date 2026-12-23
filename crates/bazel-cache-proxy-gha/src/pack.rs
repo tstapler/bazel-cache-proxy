@@ -1399,17 +1399,36 @@ fn not_visible(key: &str) -> CacheError {
     ))
 }
 
-/// Bounds the total time a flush spends waiting for entries to become visible.
-struct Budget(tokio::time::Instant);
+/// Bounds the total time a flush spends sleeping for entries to become visible. The allowance
+/// is spent only while waiting (not from when the flush began), so a long upload phase does not
+/// use it up; the flush cutoff, when there is one, is the other bound.
+struct Budget {
+    spent_ms: std::sync::atomic::AtomicU64,
+    cutoff: Option<tokio::time::Instant>,
+}
 
 impl Budget {
     fn new(cutoff: Option<tokio::time::Instant>) -> Self {
-        let end = tokio::time::Instant::now() + VISIBILITY_BUDGET;
-        Self(cutoff.map_or(end, |c| end.min(c)))
+        Self {
+            spent_ms: std::sync::atomic::AtomicU64::new(0),
+            cutoff,
+        }
+    }
+    /// Time until the hard cutoff (`None` without one).
+    fn until_cutoff(&self) -> Option<std::time::Duration> {
+        self.cutoff
+            .map(|c| c.saturating_duration_since(tokio::time::Instant::now()))
     }
     fn remaining(&self) -> std::time::Duration {
-        self.0
-            .saturating_duration_since(tokio::time::Instant::now())
+        let spent = std::time::Duration::from_millis(
+            self.spent_ms.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let left = VISIBILITY_BUDGET.saturating_sub(spent);
+        self.until_cutoff().map_or(left, |c| left.min(c))
+    }
+    fn spend(&self, d: std::time::Duration) {
+        self.spent_ms
+            .fetch_add(d.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1482,6 +1501,7 @@ impl PackBackend {
                     break;
                 }
                 tokio::time::sleep(wait).await;
+                budget.spend(wait);
             }
             match self.transport.exists(key).await {
                 Ok(true) => return Visibility::Yes,
@@ -1888,15 +1908,21 @@ impl PackBackend {
         if blobs == 0 {
             return Ok(None);
         }
+        let saved_at = tokio::time::Instant::now();
         let mut key = self.save_unique(key, Payload::File(tmp.path())).await?;
+        let save_took = saved_at.elapsed();
         // The manifest must never name a pack the service does not serve back.
         if self.wait_visible(&key, budget).await == Visibility::No {
-            // Save once more under a fresh key rather than drop the pack, but only while the
-            // shared budget (and so the flush cutoff) still has time to confirm the new entry.
-            if budget.remaining() < RESAVE_MIN_REMAINING {
+            // Save once more under a fresh key rather than drop the pack, but only if the budget
+            // and the flush cutoff leave room for a repeat of the first save plus its probes: a
+            // re-save cut off by the shutdown timeout would lose the whole flush's manifest.
+            let need = save_took * 2 + RESAVE_MIN_REMAINING;
+            if budget.remaining() < RESAVE_MIN_REMAINING
+                || budget.until_cutoff().is_some_and(|c| c < need)
+            {
                 return Err(not_visible(&key));
             }
-            // The first entry stays behind unreferenced and ages out with the cache's eviction.
+            // The first entry stays behind unreferenced; the service evicts unused entries.
             warn!(%key, "saved pack is not visible; saving it again under a fresh key");
             key = self
                 .save_unique(&format!("{key}-r"), Payload::File(tmp.path()))
@@ -3397,7 +3423,12 @@ mod tests {
             pack_keys(&t)
         );
         let m = newest_manifest_of(&t);
-        assert!(m.packs.iter().all(|p| pack_keys(&t).contains(&p.key)));
+        assert!(!m.packs.is_empty());
+        assert!(
+            m.packs.iter().all(|p| p.key.ends_with("-r")),
+            "the manifest must name the re-saved key: {:?}",
+            m.packs.iter().map(|p| &p.key).collect::<Vec<_>>()
+        );
         assert!(survives(&t, EntryKind::CAS, &h).await);
     }
 
@@ -3420,14 +3451,66 @@ mod tests {
             .count();
         assert_eq!(packs, 2, "one save plus exactly one re-save");
         assert!(t0.elapsed() <= VISIBILITY_BUDGET + std::time::Duration::from_secs(1));
-        assert!(outcome.is_err() || t.attempts.lock().unwrap().len() >= 2);
-        assert!(outcome.is_err() || outcome.unwrap().packs_failed == 1);
+        match outcome {
+            Err(_) => {}
+            Ok(r) => assert_eq!(r.packs_failed, 1),
+        }
         assert!(!t
             .entries
             .lock()
             .unwrap()
             .iter()
             .any(|(k, _)| k.contains("-manifest-")));
+    }
+
+    fn pack_saves(t: &FakeTransport) -> usize {
+        t.attempts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.contains("-pack-"))
+            .count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_upload_phase_does_not_use_up_the_visibility_wait() {
+        let t = Arc::new(FakeTransport {
+            save_delay: Some(std::time::Duration::from_secs(30)),
+            ..Default::default()
+        });
+        t.exists_misses
+            .store(5, std::sync::atomic::Ordering::SeqCst);
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        put(&b, EntryKind::CAS, b"x").await;
+        let r = b.flush().await.unwrap();
+        assert_eq!(
+            (r.packs_uploaded, r.packs_failed),
+            (1, 0),
+            "{:?}",
+            r.warnings
+        );
+        assert_eq!(pack_saves(&t), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_re_save_that_could_not_finish_before_the_cutoff_is_not_started() {
+        let t = Arc::new(FakeTransport {
+            save_delay: Some(std::time::Duration::from_secs(10)),
+            ..Default::default()
+        });
+        t.exists_misses
+            .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        put(&b, EntryKind::CAS, b"x").await;
+        let cutoff = tokio::time::Instant::now() + std::time::Duration::from_secs(40);
+        let _ = b.flush_by(Some(cutoff)).await;
+        assert_eq!(
+            pack_saves(&t),
+            1,
+            "a 10s re-save does not fit in what is left"
+        );
     }
 
     #[tokio::test(start_paused = true)]
