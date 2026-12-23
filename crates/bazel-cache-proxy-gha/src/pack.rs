@@ -88,6 +88,8 @@ pub struct PackConfig {
     /// Local disk cache directory.
     pub root: PathBuf,
     pub max_local_bytes: u64,
+    /// How the local store (and a restore that overflows it) picks what to drop.
+    pub eviction_policy: bazel_cache_proxy_disk::EvictionPolicy,
     /// Uncompressed bytes per pack (built into a temp file, uploaded in blocks).
     pub max_pack_bytes: u64,
     /// Largest single blob that is persisted, as a pack of its own when it exceeds
@@ -97,6 +99,8 @@ pub struct PackConfig {
     pub max_packs: usize,
     /// When false the cache is restored but never published (e.g. pull requests).
     pub upload: bool,
+    /// On a rewrite, leave out restored CAS blobs no action result reaches (see `sweep`).
+    pub sweep_unreachable: bool,
     /// Longest one flush spends uploading packs; the rest stays pending for the next flush.
     /// Zero means no limit.
     pub flush_deadline: std::time::Duration,
@@ -225,6 +229,8 @@ struct State {
     flush_seq: u64,
     /// CAS hashes inside packs of the current chain; they stay servable if evicted locally.
     persisted: HashSet<String>,
+    /// CAS blobs dropped at open because no action result reaches them; reported by the next flush.
+    swept: u64,
     /// How many flushes in a row each action result has been held back.
     deferred_age: HashMap<(EntryKind, String), u32>,
     /// Consecutive failed uploads of a blob that had a pack to itself.
@@ -355,13 +361,25 @@ impl PackBackend {
         // The packs were unpacked beside the LRU, so the store may exceed its limit; shrink it by
         // whole actions rather than let eviction pick blobs one at a time.
         {
-            let (root, max) = (cfg.root.clone(), cfg.max_local_bytes);
+            let (root, max, policy) = (cfg.root.clone(), cfg.max_local_bytes, cfg.eviction_policy);
             let protect: HashSet<String> = state.new_blobs.iter().map(|b| b.1.clone()).collect();
-            tokio::task::spawn_blocking(move || crate::trim::trim_to_budget(&root, max, &protect))
+            tokio::task::spawn_blocking(move || {
+                crate::trim::trim_to_budget(&root, max, &protect, policy)
+            })
+            .await
+            .map_err(|e| CacheError::Internal(e.to_string()))?;
+        }
+        if cfg.sweep_unreachable && cfg.upload && !state.restore_unsafe && !state.degraded {
+            let root = cfg.root.clone();
+            let swept = tokio::task::spawn_blocking(move || crate::sweep::sweep(&root))
                 .await
                 .map_err(|e| CacheError::Internal(e.to_string()))?;
+            state.persisted.retain(|h| !swept.contains(h));
+            state.swept = swept.len() as u64;
         }
-        let local = DiskBackend::new(cfg.root.clone(), cfg.max_local_bytes).await?;
+        let local =
+            DiskBackend::with_policy(cfg.root.clone(), cfg.max_local_bytes, cfg.eviction_policy)
+                .await?;
         Ok(Self {
             local,
             transport,
@@ -1404,6 +1422,7 @@ impl StorageBackend for PackBackend {
                 st.degraded = false;
                 st.force_compact = p.rewrite_next;
                 let mut report = p.report;
+                report.blobs_swept = std::mem::take(&mut st.swept);
                 report.blobs_quarantined = st.quarantined.len() as u64;
                 Ok(report)
             }
@@ -2523,10 +2542,12 @@ mod tests {
             prefix: "t".into(),
             root: dir.path().to_path_buf(),
             max_local_bytes: 1 << 30,
+            eviction_policy: Default::default(),
             max_pack_bytes: 1 << 20,
             max_blob_bytes: 0,
             max_packs: 8,
             upload: true,
+            sweep_unreachable: false,
             flush_deadline: std::time::Duration::ZERO,
             run_id: run.into(),
             compression_level: 3,
@@ -4498,6 +4519,177 @@ mod tests {
             .await
             .new_blobs
             .contains(&(EntryKind::AC, ac_hash)));
+    }
+
+    // ---- mark and sweep ----
+
+    fn sweep_cfg(d: &TempDir, run: &str) -> PackConfig {
+        PackConfig {
+            sweep_unreachable: true,
+            ..cfg(d, run)
+        }
+    }
+
+    /// Publishes: an action reaching two files, one by stdout and one through a tree, plus an
+    /// orphan no action result names. Returns (reachable hashes, orphan hash).
+    async fn publish_reachable_and_orphan(t: &Arc<FakeTransport>) -> (Vec<String>, String) {
+        let d = TempDir::new().unwrap();
+        let a = PackBackend::open(sweep_cfg(&d, "1-1"), t.clone())
+            .await
+            .unwrap();
+        let out = put(&a, EntryKind::CAS, b"output file").await;
+        let log = put(&a, EntryKind::CAS, b"stdout text").await;
+        let leaf = put(&a, EntryKind::CAS, b"tree leaf").await;
+        let tree = tree_with(&[(&leaf, 9)], &[]);
+        let tree_h = put(&a, EntryKind::CAS, &tree).await;
+        let orphan = put(&a, EntryKind::CAS, b"nobody names me").await;
+        let ar = ActionResult {
+            output_files: vec![output_file(&out, 11)],
+            stdout_digest: digest(&log, 11),
+            output_directories: vec![bazel_cache_proxy_core::proto::reapi::OutputDirectory {
+                path: "d".into(),
+                tree_digest: digest(&tree_h, tree.len()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        put_raw(&a, EntryKind::AC, "act", ar.encode_to_vec()).await;
+        a.flush().await.unwrap();
+        (vec![out, log, leaf, tree_h], orphan)
+    }
+
+    #[tokio::test]
+    async fn opening_drops_blobs_no_action_result_reaches_and_the_rewrite_leaves_them_out() {
+        let t = Arc::new(FakeTransport::default());
+        let (reachable, orphan) = publish_reachable_and_orphan(&t).await;
+        assert!(
+            survives(&t, EntryKind::CAS, &orphan).await,
+            "published by the first flush"
+        );
+
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(sweep_cfg(&d, "2-1"), t.clone())
+            .await
+            .unwrap();
+        assert!(
+            read(&b, EntryKind::CAS, &orphan).await.is_none(),
+            "orphan still on local disk"
+        );
+        put(&b, EntryKind::CAS, b"new this run").await;
+        b.state.lock().await.force_compact = true;
+        let r = b.flush().await.unwrap();
+        assert!(r.compacted);
+        assert_eq!(r.blobs_swept, 1);
+
+        assert!(
+            !survives(&t, EntryKind::CAS, &orphan).await,
+            "orphan left in the chain"
+        );
+        for h in &reachable {
+            assert!(
+                survives(&t, EntryKind::CAS, h).await,
+                "reachable blob {h} lost"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cas_only_blob_beside_action_results_is_swept_and_looks_like_a_plain_miss() {
+        let t = Arc::new(FakeTransport::default());
+        let (_, orphan) = publish_reachable_and_orphan(&t).await;
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(sweep_cfg(&d, "2-1"), t.clone())
+            .await
+            .unwrap();
+        // Neither error: Bazel sees a missing blob and uploads it again.
+        assert_eq!(b.contains(EntryKind::CAS, &orphan, -1).await.unwrap(), None);
+        assert!(b.get(EntryKind::CAS, &orphan, -1).await.unwrap().is_none());
+        let again = put(&b, EntryKind::CAS, b"nobody names me").await;
+        assert_eq!(again, orphan);
+        assert!(read(&b, EntryKind::CAS, &orphan).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_read_only_run_keeps_its_blobs() {
+        let t = Arc::new(FakeTransport::default());
+        let (_, orphan) = publish_reachable_and_orphan(&t).await;
+        let d = TempDir::new().unwrap();
+        let mut c = sweep_cfg(&d, "2-1");
+        c.upload = false;
+        let b = PackBackend::open(c, t.clone()).await.unwrap();
+        assert!(read(&b, EntryKind::CAS, &orphan).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_degraded_restore_is_not_swept() {
+        let t = Arc::new(FakeTransport::default());
+        let (pack, _) = poisoned_pack(); // one entry is rejected, so the restore is degraded
+        let orphan = format!("{:x}", Sha256::digest(b"orphan"));
+        let healthy = tar_zst(&[
+            (&format!("ac/{}", "a".repeat(64)), &ac_body("x")),
+            (&format!("cas/{orphan}"), b"orphan"),
+        ]);
+        seed(&t, "t-pack-x-f1-0", pack);
+        seed(&t, "t-pack-x-f1-1", healthy.clone());
+        seed_manifest(&t, "t-manifest-x-f1", &["t-pack-x-f1-0", "t-pack-x-f1-1"]);
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(sweep_cfg(&d, "1-1"), t.clone())
+            .await
+            .unwrap();
+        assert!(read(&b, EntryKind::CAS, &orphan).await.is_some());
+        // Same store, healthy restore: the orphan is swept.
+        let t2 = Arc::new(FakeTransport::default());
+        seed(&t2, "t-pack-x-f1-1", healthy);
+        seed_manifest(&t2, "t-manifest-x-f1", &["t-pack-x-f1-1"]);
+        let d2 = TempDir::new().unwrap();
+        let b2 = PackBackend::open(sweep_cfg(&d2, "1-1"), t2).await.unwrap();
+        assert!(read(&b2, EntryKind::CAS, &orphan).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_store_with_no_action_results_is_not_swept() {
+        let t = Arc::new(FakeTransport::default());
+        let d = TempDir::new().unwrap();
+        let a = PackBackend::open(sweep_cfg(&d, "1-1"), t.clone())
+            .await
+            .unwrap();
+        let h = put(&a, EntryKind::CAS, b"cas only").await;
+        a.flush().await.unwrap();
+        let d2 = TempDir::new().unwrap();
+        let b = PackBackend::open(sweep_cfg(&d2, "2-1"), t.clone())
+            .await
+            .unwrap();
+        assert!(read(&b, EntryKind::CAS, &h).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_action_result_that_cannot_be_traced_disables_the_sweep() {
+        let t = Arc::new(FakeTransport::default());
+        // Its tree is not in the store, so the files it names are unknown.
+        let ar = ActionResult {
+            output_directories: vec![bazel_cache_proxy_core::proto::reapi::OutputDirectory {
+                path: "d".into(),
+                tree_digest: digest(&"e".repeat(64), 10),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let orphan = format!("{:x}", Sha256::digest(b"orphan"));
+        seed(
+            &t,
+            "t-pack-x-f1-0",
+            tar_zst(&[
+                (&format!("ac/{}", "a".repeat(64)), &ar),
+                (&format!("cas/{orphan}"), b"orphan"),
+            ]),
+        );
+        seed_manifest(&t, "t-manifest-x-f1", &["t-pack-x-f1-0"]);
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(sweep_cfg(&d, "1-1"), t.clone())
+            .await
+            .unwrap();
+        assert!(read(&b, EntryKind::CAS, &orphan).await.is_some());
     }
 
     // ---- compression settings ----

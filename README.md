@@ -100,7 +100,9 @@ and signed storage URLs are never logged. See [SECURITY.md](SECURITY.md).
   blobs; CI runs the smoke test with it and `--remote_download_toplevel`).
 - `max_local_bytes` (default 4 GiB) bounds the local cache once builds write to it; a restored
   chain larger than that is not trimmed until the first write.
-- AC and CAS entries are evicted independently, so an AC entry can outlive blobs it references.
+- With `eviction_policy = "lru"` AC and CAS entries are evicted independently, so an AC entry can
+  outlive blobs it references; the default `"value"` evicts an action result with the outputs only it
+  names, lowest rebuild cost per byte first (`docs/reference/configuration.md`).
   With `--remote_download_toplevel` set `--experimental_remote_cache_eviction_retries=5` so Bazel
   recovers instead of failing.
 - Blobs larger than `max_pack_bytes` (default 200 MiB) are never persisted.

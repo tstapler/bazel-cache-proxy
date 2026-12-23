@@ -8,6 +8,7 @@
 
 pub mod client;
 pub mod pack;
+mod sweep;
 pub mod transport;
 mod trim;
 

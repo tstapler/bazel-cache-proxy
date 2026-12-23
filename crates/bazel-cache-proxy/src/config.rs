@@ -1,3 +1,4 @@
+use bazel_cache_proxy_disk::EvictionPolicy;
 use bytesize::ByteSize;
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -52,6 +53,10 @@ pub struct DiskConfig {
     pub root: PathBuf,
     #[serde(default = "default_max_size")]
     pub max_size_bytes: ByteSize,
+    /// `"value"` (default) drops the entries cheapest to rebuild per byte first; `"lru"` the
+    /// least recently used.
+    #[serde(default)]
+    pub eviction_policy: EvictionPolicy,
 }
 
 fn default_max_size() -> ByteSize {
@@ -86,6 +91,10 @@ pub struct GhaConfig {
     pub root: Option<PathBuf>,
     #[serde(default = "default_gha_local_max")]
     pub max_local_bytes: ByteSize,
+    /// What to drop when the local store (or a restore into it) is over `max_local_bytes`:
+    /// `"value"` (default) the entries cheapest to rebuild per byte, `"lru"` the oldest.
+    #[serde(default)]
+    pub eviction_policy: EvictionPolicy,
     /// Uncompressed bytes per pack.
     #[serde(default = "default_gha_pack_size")]
     pub max_pack_bytes: ByteSize,
@@ -106,7 +115,10 @@ pub struct GhaConfig {
     /// 10 to 27 with long-distance matching (a window within 27 stays readable by older releases).
     #[serde(default = "default_gha_compression_window_log")]
     pub compression_window_log: u32,
-    /// Longest one flush uploading packs before publishing what it has. Unset means
+    /// On a rewrite, drop restored CAS blobs that no action result reaches.
+    #[serde(default = "default_true")]
+    pub sweep_unreachable: bool,
+    /// Longest one flush spends uploading packs before publishing what it has. Unset means
     /// 240, lowered to fit `shutdown_flush_timeout_secs` (see [`GhaConfig::flush_deadline`]).
     /// An explicit value must leave `FLUSH_DEADLINE_MARGIN_SECS` of that timeout for the
     /// visibility probes and the manifest publish; `0` (no limit) is rejected.
