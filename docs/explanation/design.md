@@ -57,7 +57,7 @@ Memory stays flat: a pack is built by streaming each blob through tar and zstd i
 file, uploaded from that file block by block, and restored by streaming the download to a scratch
 file that is unpacked entry by entry (CAS digests are verified while copying). The scratch
 directory `<root>/.pack-tmp` is emptied on startup. This is why `max_blob_bytes` may go up to
-2 GiB; the remaining cost is scratch disk, not RAM.
+2 GiB; the remaining cost is scratch disk, not RAM, apart from the zstd window (default 2^27: about 128 MiB per decoder, at least that per compressor).
 
 Bounds and failure handling:
 
