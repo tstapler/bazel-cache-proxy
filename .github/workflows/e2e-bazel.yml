@@ -71,6 +71,7 @@ jobs:
           - 08-eviction-pressure
           - 09-oversized-blob
           - 10-visibility-lag
+          - 11-incomplete-rewrite
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false }

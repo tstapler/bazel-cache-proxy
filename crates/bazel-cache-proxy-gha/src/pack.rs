@@ -1475,6 +1475,8 @@ impl PackBackend {
     }
 
     async fn wait_visible_on(&self, key: &str, budget: &Budget, schedule: &[u64]) -> Visibility {
+        let started = tokio::time::Instant::now();
+        let mut probes = 0u32;
         for &ms in schedule {
             if ms > 0 {
                 let wait = std::time::Duration::from_millis(ms).min(budget.remaining());
@@ -1483,8 +1485,14 @@ impl PackBackend {
                 }
                 tokio::time::sleep(wait).await;
             }
+            probes += 1;
             match self.transport.exists(key).await {
-                Ok(true) => return Visibility::Yes,
+                Ok(true) => {
+                    if probes > 1 {
+                        info!(%key, probes, waited_ms = started.elapsed().as_millis() as u64, "entry became visible after a lag");
+                    }
+                    return Visibility::Yes;
+                }
                 Ok(false) => {}
                 Err(e) => {
                     warn!(%key, "cannot tell whether the entry is served: {e}");
@@ -1492,6 +1500,9 @@ impl PackBackend {
                 }
             }
         }
+        // Save and lookup use the same exact key and version, so a miss here is the service
+        // not serving a finalized entry (yet); the probe count and wait say how long we tried.
+        warn!(%key, probes, waited_ms = started.elapsed().as_millis() as u64, "entry still not visible");
         Visibility::No
     }
 
@@ -2051,25 +2062,22 @@ impl PackBackend {
                 )));
             } else {
                 // Some packs of the rewrite are missing, so the packs it would replace must
-                // stay in the chain; the oldest of them give way if the chain would overflow.
+                // stay in the chain. If it then overflows max_packs, dropping the oldest packs
+                // would lose whatever only they held (the failed packs' blobs, and the action
+                // results naming them), so keep the old chain whole and rewrite next flush.
                 compact = false;
                 report.compacted = false;
                 partial_rewrite = true;
-                uploaded = up.uploaded;
-                let excess = (base.len() + uploaded.len()).saturating_sub(max_packs);
-                if excess > 0 {
-                    // The dropped packs' blobs are no longer in the chain, and the chain's
-                    // other blobs are not tracked per pack: keep only what this flush proved.
-                    persisted = up.persisted;
+                if base.len() + up.uploaded.len() > max_packs {
+                    report.warnings.push(
+                        "the rewrite is incomplete and does not fit beside the existing packs; kept the existing chain"
+                            .into(),
+                    );
+                    uploaded = Vec::new();
+                    // Nothing of this run was published; rewrite_next re-lists local disk.
                 } else {
+                    uploaded = up.uploaded;
                     persisted.extend(up.persisted);
-                }
-                for p in base.drain(..excess.min(base.len())) {
-                    report.warnings.push(format!(
-                        "pack {} left out of the manifest to stay within max_packs",
-                        p.key
-                    ));
-                    dropped.insert(p.key);
                 }
             }
         } else {
@@ -5075,6 +5083,92 @@ mod tests {
         }
     }
 
+    /// Adds `n` 1 MiB blobs, each named by an action result, to `b`; `fresh` makes them the
+    /// newest local blobs so a rewrite uploads them first.
+    async fn put_with_acs(
+        b: &PackBackend,
+        dir: &TempDir,
+        salt: u8,
+        n: usize,
+        fresh: bool,
+    ) -> (Vec<String>, Vec<String>) {
+        let blobs = put_packs(b, n, dir, salt).await;
+        if fresh {
+            for h in &blobs {
+                std::fs::File::options()
+                    .write(true)
+                    .open(dir.path().join("CAS").join(h))
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now())
+                    .unwrap();
+            }
+        }
+        let mut acs = Vec::new();
+        for (i, h) in blobs.iter().enumerate() {
+            let seed = format!("ac-{salt}-{i}");
+            acs.push(put_raw(b, EntryKind::AC, &seed, action_result(&[(h, LIMIT as i64)])).await);
+        }
+        (blobs, acs)
+    }
+
+    /// Reproduces the stapler-squad collapse: a rewrite with one failed pack used to list its
+    /// partial packs beside the oldest-first remainder of the old chain, losing what only the
+    /// dropped packs held (here a blob and the action result naming it).
+    #[tokio::test]
+    async fn an_incomplete_rewrite_that_overflows_keeps_the_existing_chain() {
+        let t = Arc::new(FakeTransport::default());
+        let mut c1 = cfg(&TempDir::new().unwrap(), "1-1");
+        c1.max_packs = 6;
+        let d1 = TempDir::new().unwrap();
+        c1.root = d1.path().to_path_buf();
+        let b1 = PackBackend::open(c1, t.clone()).await.unwrap();
+        let (old_blobs, old_acs) = put_with_acs(&b1, &d1, 1, 3, false).await;
+        b1.flush().await.unwrap();
+        let old_chain: Vec<String> = newest_manifest_of(&t)
+            .packs
+            .iter()
+            .map(|p| p.key.clone())
+            .collect();
+
+        let d2 = TempDir::new().unwrap();
+        let mut c2 = cfg(&d2, "2-1");
+        c2.max_packs = 6;
+        let b2 = PackBackend::open(c2, t.clone()).await.unwrap();
+        let (new_blobs, _) = put_with_acs(&b2, &d2, 2, 2, true).await;
+        // Chunk 3 (the fourth newest) holds an old blob.
+        *t.fail_saves.lock().unwrap() = Some(|k| k.contains("-f1-3"));
+        let r = b2.flush().await.unwrap();
+        assert!(r.partial && !r.compacted, "{r:?}");
+
+        let new_chain: Vec<String> = newest_manifest_of(&t)
+            .packs
+            .iter()
+            .map(|p| p.key.clone())
+            .collect();
+        assert_eq!(new_chain, old_chain, "the old chain must be kept whole");
+        let (b3, _d3) = restored(&t, "3-1").await;
+        for h in &old_acs {
+            assert!(
+                read(&b3, EntryKind::AC, h).await.is_some(),
+                "action result lost"
+            );
+        }
+        for h in &old_blobs {
+            assert!(read(&b3, EntryKind::CAS, h).await.is_some(), "blob lost");
+        }
+
+        // The run's own data is offered again: once the service recovers it is published.
+        *t.fail_saves.lock().unwrap() = None;
+        b2.flush().await.unwrap();
+        let (b4, _d4) = restored(&t, "4-1").await;
+        for h in new_blobs.iter().chain(&old_blobs) {
+            assert!(
+                read(&b4, EntryKind::CAS, h).await.is_some(),
+                "blob lost after recovery"
+            );
+        }
+    }
+
     // ---- dangling action results are not served ----
 
     #[tokio::test]
@@ -5470,7 +5564,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blobs_of_packs_dropped_to_fit_max_packs_stop_counting_as_persisted() {
+    async fn an_incomplete_overflowing_rewrite_keeps_the_blobs_of_the_chain_persisted() {
         let t = Arc::new(FakeTransport::default());
         let (b1, d1) = restored(&t, "1-1").await;
         let old = put_packs(&b1, 1, &d1, 27).await;
@@ -5500,8 +5594,8 @@ mod tests {
         let st = b2.state.lock().await;
         assert!(st.packs.len() <= 2, "{:?}", st.packs);
         assert!(
-            !st.persisted.contains(&old[0]),
-            "a blob of a pack left out of the manifest is not in the chain"
+            st.persisted.contains(&old[0]),
+            "the incomplete rewrite must not drop the packs that still hold this blob"
         );
     }
 
