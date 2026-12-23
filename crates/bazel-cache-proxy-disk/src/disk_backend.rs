@@ -1,4 +1,5 @@
-use crate::eviction::{evict_to_fit, sub_saturating};
+use crate::eviction::{evict_to_fit, read_info, seed_index, sub_saturating, Tracker};
+use crate::value::{ActionInfo, EvictionPolicy, READ_CAP};
 use async_trait::async_trait;
 use bazel_cache_proxy_core::{
     backend::StorageBackend, digest::Digest, entry_kind::EntryKind, error::CacheError,
@@ -38,16 +39,25 @@ pub struct DiskBackend {
     root: PathBuf,
     max_size: u64,
     current_size: Arc<AtomicU64>,
-    lru: Arc<Mutex<LruCache<String, u64>>>,
+    lru: Arc<Mutex<Tracker>>,
     tmp_seq: AtomicU64,
     /// Bounds the disk that streams of unknown size can claim at once.
     unknown_size_streams: tokio::sync::Semaphore,
 }
 
 impl DiskBackend {
-    /// Create or open a DiskBackend at `root` with `max_size_bytes` LRU eviction limit.
+    /// Create or open a DiskBackend at `root` limited to `max_size_bytes`, evicting by the
+    /// default [`EvictionPolicy`].
     pub async fn new(root: PathBuf, max_size_bytes: u64) -> Result<Self, CacheError> {
-        Self::with_lru_capacity(root, max_size_bytes, 1_000_000).await
+        Self::with_policy(root, max_size_bytes, EvictionPolicy::default()).await
+    }
+
+    pub async fn with_policy(
+        root: PathBuf,
+        max_size_bytes: u64,
+        policy: EvictionPolicy,
+    ) -> Result<Self, CacheError> {
+        Self::open(root, max_size_bytes, 1_000_000, policy).await
     }
 
     /// `lru_capacity` bounds the number of tracked entries; the oldest is deleted beyond it.
@@ -55,6 +65,21 @@ impl DiskBackend {
         root: PathBuf,
         max_size_bytes: u64,
         lru_capacity: usize,
+    ) -> Result<Self, CacheError> {
+        Self::open(
+            root,
+            max_size_bytes,
+            lru_capacity,
+            EvictionPolicy::default(),
+        )
+        .await
+    }
+
+    async fn open(
+        root: PathBuf,
+        max_size_bytes: u64,
+        lru_capacity: usize,
+        policy: EvictionPolicy,
     ) -> Result<Self, CacheError> {
         // Create subdirs
         for kind in &["AC", "CAS"] {
@@ -104,11 +129,25 @@ impl DiskBackend {
             }
         }
 
+        // An unbounded store never evicts, so it needs no ranking.
+        let value = if policy == EvictionPolicy::Value && max_size_bytes > 0 {
+            let oldest_first: Vec<(String, u64)> =
+                lru.iter().rev().map(|(k, s)| (k.clone(), *s)).collect();
+            let r = root.clone();
+            Some(
+                tokio::task::spawn_blocking(move || seed_index(&r, &oldest_first))
+                    .await
+                    .map_err(|e| CacheError::Internal(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+
         Ok(Self {
             root,
             max_size: max_size_bytes,
             current_size: Arc::new(AtomicU64::new(total_size)),
-            lru: Arc::new(Mutex::new(lru)),
+            lru: Arc::new(Mutex::new(Tracker::new(lru, value))),
             tmp_seq: AtomicU64::new(0),
             unknown_size_streams: tokio::sync::Semaphore::new(MAX_UNKNOWN_SIZE_STREAMS),
         })
@@ -126,13 +165,25 @@ impl DiskBackend {
             .join(format!("{hash}.{n}.tmp"))
     }
 
+    /// What eviction needs to know about an action result just written to `path`.
+    async fn action_info(&self, kind: EntryKind, path: &Path, size: u64) -> Option<ActionInfo> {
+        if kind != EntryKind::AC || size > READ_CAP || self.max_size == 0 {
+            return None;
+        }
+        let bytes = tokio::fs::read(path).await.ok()?;
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || read_info(&root, &bytes))
+            .await
+            .ok()?
+    }
+
     fn lru_key(kind: EntryKind, hash: &str) -> String {
         format!("{}/{hash}", kind.path_segment())
     }
 
     /// Number of entries the LRU tracks (equals the file count at quiescence).
     pub async fn tracked_entries(&self) -> usize {
-        self.lru.lock().await.len()
+        self.lru.lock().await.lru.len()
     }
 
     pub fn current_size(&self) -> u64 {
@@ -304,6 +355,7 @@ impl StorageBackend for DiskBackend {
             Ok(()) => {
                 let actual_size = actual_written as u64;
                 let key = Self::lru_key(kind, hash);
+                let info = self.action_info(kind, &tmp_path, actual_size).await;
                 // Rename and LRU push happen under one lock with no await between them, so a
                 // concurrent evict/delete never sees the file without its entry (or vice versa)
                 // and a cancelled put cannot leave a live file untracked.
@@ -311,7 +363,7 @@ impl StorageBackend for DiskBackend {
                 std::fs::rename(&tmp_path, &final_path)
                     .map_err(|e| CacheError::Io(e.to_string()))?;
                 tmp.disarm();
-                let pushed = lru.push(key.clone(), actual_size);
+                let pushed = lru.record(&key, actual_size, info.as_ref());
                 self.current_size.fetch_add(actual_size, Ordering::Relaxed);
                 if let Some((k, old)) = pushed {
                     sub_saturating(&self.current_size, old);
@@ -336,7 +388,7 @@ impl StorageBackend for DiskBackend {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(CacheError::Io(e.to_string())),
         }
-        if let Some(size) = lru.pop(&key) {
+        if let Some(size) = lru.remove(&key) {
             sub_saturating(&self.current_size, size);
         }
         Ok(())
@@ -1002,11 +1054,11 @@ mod tests {
                 tokio::spawn(async move { b.put(EntryKind::CAS, &hash, -1, Box::new(rx)).await }),
             ));
         }
-        for _ in 0..200 {
+        for _ in 0..5000 {
             if backend.unknown_size_streams.available_permits() == 0 {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
         let (_, r) = try_put_unknown(&backend, b"extra").await;
         assert!(matches!(r, Err(CacheError::BackendUnavailable(_))), "{r:?}");
@@ -1043,5 +1095,154 @@ mod tests {
         assert!(present(&backend, &a, 30).await);
         assert!(present(&backend, &b, 50).await);
         assert_eq!(backend.current_size(), 80);
+    }
+
+    mod by_value {
+        use super::*;
+        use crate::value::exec_metadata;
+        use bazel_cache_proxy_core::proto::reapi::{ActionResult, Digest as CasDigest, OutputFile};
+        use prost::Message;
+        use sha2::{Digest as _, Sha256};
+
+        async fn blob(b: &DiskBackend, tag: &str, len: usize) -> String {
+            let data = tag.repeat(len / tag.len() + 1).as_bytes()[..len].to_vec();
+            put_bytes(b, EntryKind::CAS, &data).await
+        }
+
+        async fn action(b: &DiskBackend, key: &str, outs: &[(&str, i64)], cost_s: u64) -> String {
+            let ar = ActionResult {
+                output_files: outs
+                    .iter()
+                    .map(|(h, n)| OutputFile {
+                        path: "o".into(),
+                        digest: Some(CasDigest {
+                            hash: (*h).into(),
+                            size_bytes: *n,
+                        }),
+                        ..Default::default()
+                    })
+                    .collect(),
+                execution_metadata: exec_metadata(cost_s * 1_000_000),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let k = format!("{:x}", Sha256::digest(key.as_bytes()));
+            b.put(
+                EntryKind::AC,
+                &k,
+                ar.len() as i64,
+                Box::new(std::io::Cursor::new(ar)),
+            )
+            .await
+            .unwrap();
+            k
+        }
+
+        async fn has(b: &DiskBackend, kind: EntryKind, h: &str) -> bool {
+            b.contains(kind, h, 0).await.unwrap().is_some()
+        }
+
+        async fn store(policy: EvictionPolicy) -> (DiskBackend, TempDir) {
+            let dir = TempDir::new().unwrap();
+            let b = DiskBackend::with_policy(dir.path().to_path_buf(), 2500, policy)
+                .await
+                .unwrap();
+            (b, dir)
+        }
+
+        /// An hour-long action first, then a cheap one, then enough new data to force eviction.
+        async fn pressure(b: &DiskBackend) -> (String, String, String, String) {
+            let (o1, o2) = (blob(b, "exp", 900).await, blob(b, "cheap", 900).await);
+            let exp = action(b, "exp", &[(&o1, 900)], 3600).await;
+            let cheap = action(b, "cheap", &[(&o2, 900)], 1).await;
+            blob(b, "fresh", 600).await;
+            (exp, o1, cheap, o2)
+        }
+
+        #[tokio::test]
+        async fn value_evicts_the_cheap_action_whole_and_keeps_the_expensive_one() {
+            let (b, _d) = store(EvictionPolicy::Value).await;
+            let (exp, o1, cheap, o2) = pressure(&b).await;
+            assert!(has(&b, EntryKind::AC, &exp).await && has(&b, EntryKind::CAS, &o1).await);
+            assert!(
+                !has(&b, EntryKind::AC, &cheap).await,
+                "cheap action result survived"
+            );
+            assert!(
+                !has(&b, EntryKind::CAS, &o2).await,
+                "cheap action output survived"
+            );
+            assert!(b.current_size() <= 2500);
+        }
+
+        #[tokio::test]
+        async fn lru_evicts_the_oldest_action_however_expensive() {
+            let (b, _d) = store(EvictionPolicy::Lru).await;
+            let (exp, o1, ..) = pressure(&b).await;
+            assert!(
+                !has(&b, EntryKind::CAS, &o1).await,
+                "oldest output should go first"
+            );
+            assert!(!has(&b, EntryKind::AC, &exp).await || !has(&b, EntryKind::CAS, &o1).await);
+        }
+
+        #[tokio::test]
+        async fn a_hit_makes_an_action_new_again() {
+            let (b, _d) = store(EvictionPolicy::Value).await;
+            let (o1, o2) = (blob(&b, "one", 900).await, blob(&b, "two", 900).await);
+            let one = action(&b, "one", &[(&o1, 900)], 10).await;
+            let two = action(&b, "two", &[(&o2, 900)], 10).await;
+            assert!(b.contains(EntryKind::AC, &one, 0).await.unwrap().is_some());
+            blob(&b, "fresh", 600).await;
+            assert!(has(&b, EntryKind::AC, &one).await && has(&b, EntryKind::CAS, &o1).await);
+            assert!(!has(&b, EntryKind::AC, &two).await && !has(&b, EntryKind::CAS, &o2).await);
+        }
+
+        #[tokio::test]
+        async fn a_blob_shared_with_a_surviving_action_is_not_evicted() {
+            let (b, _d) = store(EvictionPolicy::Value).await;
+            let (shared, own) = (blob(&b, "shared", 900).await, blob(&b, "own", 400).await);
+            let cheap = action(&b, "cheap", &[(&shared, 900), (&own, 400)], 1).await;
+            let dear = action(&b, "dear", &[(&shared, 900)], 5000).await;
+            blob(&b, "fresh", 1000).await;
+            assert!(!has(&b, EntryKind::AC, &cheap).await && !has(&b, EntryKind::CAS, &own).await);
+            assert!(has(&b, EntryKind::AC, &dear).await && has(&b, EntryKind::CAS, &shared).await);
+        }
+
+        #[tokio::test]
+        async fn a_reopened_store_ranks_by_the_cost_recorded_in_its_action_results() {
+            let dir = TempDir::new().unwrap();
+            let (exp, o1, cheap, o2) = {
+                let b =
+                    DiskBackend::with_policy(dir.path().to_path_buf(), 2500, EvictionPolicy::Value)
+                        .await
+                        .unwrap();
+                let (o1, o2) = (blob(&b, "exp", 900).await, blob(&b, "cheap", 900).await);
+                // The cheap one is the newer: only its recorded cost can save the old one.
+                let exp = action(&b, "exp", &[(&o1, 900)], 3600).await;
+                let cheap = action(&b, "cheap", &[(&o2, 900)], 1).await;
+                (exp, o1, cheap, o2)
+            };
+            let b = DiskBackend::with_policy(dir.path().to_path_buf(), 2500, EvictionPolicy::Value)
+                .await
+                .unwrap();
+            blob(&b, "fresh", 600).await;
+            assert!(has(&b, EntryKind::AC, &exp).await && has(&b, EntryKind::CAS, &o1).await);
+            assert!(!has(&b, EntryKind::AC, &cheap).await && !has(&b, EntryKind::CAS, &o2).await);
+        }
+
+        #[tokio::test]
+        async fn deleting_an_action_result_leaves_its_outputs_evictable_one_by_one() {
+            let (b, _d) = store(EvictionPolicy::Value).await;
+            let o1 = blob(&b, "one", 900).await;
+            let one = action(&b, "one", &[(&o1, 900)], 99).await;
+            b.delete(EntryKind::AC, &one).await.unwrap();
+            let (o2, o3) = (blob(&b, "two", 900).await, blob(&b, "three", 900).await);
+            assert!(
+                !has(&b, EntryKind::CAS, &o1).await,
+                "oldest loose blob should go first"
+            );
+            assert!(has(&b, EntryKind::CAS, &o2).await && has(&b, EntryKind::CAS, &o3).await);
+        }
     }
 }
