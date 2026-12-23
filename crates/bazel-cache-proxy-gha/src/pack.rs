@@ -1394,22 +1394,35 @@ enum Visibility {
     Unknown,
 }
 
-/// Bounds each visibility pass: the instants after which waiting for entries to become
+/// Bounds visibility waiting: the instants after which waiting for entries to become
 /// visible must stop so the action-result pack and the manifest still fit before the cutoff.
 struct Budget {
     /// Where CAS uploads stop (cutoff minus the reserve); `None` without a cutoff.
     stop: Option<tokio::time::Instant>,
     cutoff: Option<tokio::time::Instant>,
+    /// Time spent sleeping for visibility so far in this flush; `VISIBILITY_BUDGET` caps it.
+    spent_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Budget {
     fn new(cutoff: Option<tokio::time::Instant>, stop: Option<tokio::time::Instant>) -> Self {
-        Self { stop, cutoff }
+        Self {
+            stop,
+            cutoff,
+            spent_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+    fn spend(&self, d: std::time::Duration) {
+        self.spent_ms
+            .fetch_add(d.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
     }
     /// When a pass starting now must give up. The action-result pass may use half of what lies
     /// between `stop` and the cutoff; the rest is for the manifest.
     fn until(&self, action_results: bool) -> tokio::time::Instant {
-        let by_cap = tokio::time::Instant::now() + VISIBILITY_BUDGET;
+        let spent = std::time::Duration::from_millis(
+            self.spent_ms.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let by_cap = tokio::time::Instant::now() + VISIBILITY_BUDGET.saturating_sub(spent);
         let bound = match (self.stop, self.cutoff) {
             (Some(s), Some(c)) if action_results => s + c.saturating_duration_since(s) / 2,
             (Some(s), _) => s,
@@ -1480,14 +1493,20 @@ impl PackBackend {
 
     /// Polls with a short bounded backoff: a just-saved entry can be briefly not visible.
     /// A failing probe is `Unknown` at once, and the shared `budget` caps the total waiting.
-    async fn wait_visible(&self, key: &str, until: tokio::time::Instant) -> Visibility {
-        self.wait_visible_on(key, until, &VISIBILITY_BACKOFF_MS)
+    async fn wait_visible(
+        &self,
+        key: &str,
+        budget: &Budget,
+        until: tokio::time::Instant,
+    ) -> Visibility {
+        self.wait_visible_on(key, budget, until, &VISIBILITY_BACKOFF_MS)
             .await
     }
 
     async fn wait_visible_on(
         &self,
         key: &str,
+        budget: &Budget,
         until: tokio::time::Instant,
         schedule: &[u64],
     ) -> Visibility {
@@ -1501,6 +1520,7 @@ impl PackBackend {
                     break;
                 }
                 tokio::time::sleep(wait).await;
+                budget.spend(wait);
             }
             probes += 1;
             match self.transport.exists(key).await {
@@ -1533,7 +1553,7 @@ impl PackBackend {
         let until = budget.until(false);
         for p in packs {
             if self
-                .wait_visible_on(&p.key, until, &EXISTING_PACK_BACKOFF_MS)
+                .wait_visible_on(&p.key, budget, until, &EXISTING_PACK_BACKOFF_MS)
                 .await
                 == Visibility::No
             {
@@ -1709,9 +1729,10 @@ impl PackBackend {
         // Verify only after every pack is saved: the earlier ones have had the whole upload to
         // become visible, so most cost one probe, and each pack gets its own backoff window.
         let until = budget.until(!limited);
+        let (save_streak, mut verify_streak) = (streak, 0u32);
         for (chunk, pack, blobs) in saved {
-            if self.wait_visible(&pack.key, until).await == Visibility::No {
-                streak += 1;
+            if self.wait_visible(&pack.key, budget, until).await == Visibility::No {
+                verify_streak += 1;
                 let e = CacheError::BackendUnavailable(format!(
                     "pack {} was saved but is not visible; not publishing a manifest for it",
                     pack.key
@@ -1720,6 +1741,7 @@ impl PackBackend {
                     .await;
                 continue;
             }
+            verify_streak = 0;
             if chunk.len() == 1 {
                 self.state.lock().await.blob_failures.remove(&chunk[0]);
             }
@@ -1736,7 +1758,7 @@ impl PackBackend {
             }
             out.uploaded.push(pack);
         }
-        out.streak = streak;
+        out.streak = save_streak.max(verify_streak);
         out
     }
 
@@ -2326,6 +2348,8 @@ mod tests {
         /// Pack entries are served only this long after they were saved, as a lagging read
         /// side would (needs paused tokio time and a `save_delay` for time to pass).
         visible_after: Option<std::time::Duration>,
+        /// Keys this selects are never served, though saved.
+        never_visible: Option<fn(&str) -> bool>,
         saved_at: StdMutex<HashMap<String, tokio::time::Instant>>,
         /// The next N saves answer "already exists" without storing anything, as a retried
         /// `CreateCacheEntry` does after its first reply was lost.
@@ -2377,6 +2401,9 @@ mod tests {
             use std::sync::atomic::Ordering::SeqCst;
             if self.fail_restore {
                 return Err(CacheError::BackendUnavailable("down".into()));
+            }
+            if self.never_visible.is_some_and(|n| n(key)) {
+                return Ok(false);
             }
             if let Some(lag) = self.visible_after {
                 let at = self.saved_at.lock().unwrap().get(key).copied();
@@ -3512,6 +3539,84 @@ mod tests {
             start.elapsed() <= std::time::Duration::from_millis(7600),
             "{:?}",
             start.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_action_result_pack_may_wait_half_of_the_cutoff_reserve() {
+        let t = Arc::new(FakeTransport {
+            never_visible: Some(|k| k.contains("f1a-")),
+            ..Default::default()
+        });
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        // A full-size blob leaves no room in its pack, so the action result gets a pack of its own.
+        put_with_acs(&b, &d, 1, 1, false).await;
+        let start = tokio::time::Instant::now();
+        // stop = 8s - 2s = 6s; the action-result pass may wait until 6s + (8s - 6s) / 2 = 7s.
+        let _ = b
+            .flush_by(Some(start + std::time::Duration::from_secs(8)))
+            .await;
+        let e = start.elapsed();
+        assert!(
+            e >= std::time::Duration::from_millis(6900)
+                && e <= std::time::Duration::from_millis(7100),
+            "{e:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn visibility_waits_draw_on_one_flush_wide_allowance() {
+        let t = Arc::new(FakeTransport::default());
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        let budget = Budget::new(None, None);
+        // A key that is never served: the whole 7-probe schedule (7.85s) is slept and counted.
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(
+            b.wait_visible("t-pack-missing", &budget, budget.until(false))
+                .await,
+            Visibility::No
+        );
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(7850));
+        let left = budget.until(false) - tokio::time::Instant::now();
+        assert!(
+            left <= VISIBILITY_BUDGET - std::time::Duration::from_millis(7800),
+            "{left:?}"
+        );
+        // What is left is shared with the next pass over already-published packs.
+        budget.spend(std::time::Duration::from_secs(7));
+        let t1 = tokio::time::Instant::now();
+        let packs = vec![PackRef {
+            key: "t-pack-gone".into(),
+            bytes: 1,
+            blobs: 1,
+        }];
+        let (_, gone) = b.split_visible(packs, &budget).await;
+        assert_eq!(gone.len(), 1);
+        assert!(
+            t1.elapsed() < std::time::Duration::from_millis(200),
+            "{:?}",
+            t1.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn packs_that_fail_verification_without_succeeding_back_to_back_do_not_halt_the_upload() {
+        let t = Arc::new(FakeTransport {
+            never_visible: Some(|k| ["-f1-1", "-f1-3", "-f1-5"].iter().any(|s| k.ends_with(s))),
+            ..Default::default()
+        });
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        put_packs(&b, 8, &d, 5).await;
+        let r = b.flush().await.unwrap();
+        // The last pack is uploaded (not halted by three non-consecutive failures).
+        assert_eq!(
+            (r.packs_uploaded, r.packs_failed),
+            (5, 3),
+            "{:?}",
+            r.warnings
         );
     }
 
