@@ -1,9 +1,10 @@
-//! Mark-and-sweep of unreachable CAS blobs, run when the cache is rewritten.
+//! Mark-and-sweep of unreachable CAS blobs, run once at open after the restore.
 //!
-//! Compaction used to republish every local blob, so a blob no action result names (an output of
-//! an action that was later superseded, a build-event artifact, an upload whose action result
-//! never arrived) was carried into every new chain forever. `trim` only removes such blobs when
-//! the store is over `max_local_bytes`.
+//! Compaction republishes every local blob, so a blob no action result names (an output of an
+//! action that was later superseded, a build-event artifact, an upload whose action result never
+//! arrived) was carried into every new chain forever. `trim` only removes such blobs when the
+//! store is over `max_local_bytes`. Sweeping before the proxy serves anything means no client
+//! traffic or in-flight upload can race it, so the rewrite that follows never sees the blobs.
 
 use crate::pack::{is_hash, TREE_READ_CAP};
 use crate::trim::{list, referenced};
@@ -14,20 +15,36 @@ use bazel_cache_proxy_core::{
 use prost::Message;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::SystemTime;
-use tracing::info;
+use tracing::{info, warn};
 
-/// CAS blobs under `root` that no local action result reaches and that are safe to drop.
-///
-/// A blob is spared when it is in `keep` (queued for upload, quarantined, or read this run), or
-/// when it is not older than `older_than` (written after the restore, so the action result that
-/// names it may still be on its way). Returns `None`, sweeping nothing, if any action result
-/// cannot be fully traced: the blobs it names are then unknown.
-pub(crate) fn unreachable_cas(
-    root: &Path,
-    keep: &HashSet<String>,
-    older_than: SystemTime,
-) -> Option<Vec<String>> {
+/// Deletes the CAS blobs under `root` that no local action result reaches, except `spared`
+/// (queued for their first upload). Returns the deleted hashes. Deletes nothing if there are no
+/// action results, or if any cannot be fully traced (so the blobs it names are unknown).
+pub(crate) fn sweep(root: &Path, spared: &HashSet<String>) -> HashSet<String> {
+    let Some(doomed) = unreachable_cas(root, spared) else {
+        return HashSet::new();
+    };
+    let cas = root.join(EntryKind::CAS.path_segment());
+    let swept: HashSet<String> = doomed
+        .into_iter()
+        .filter(|h| match std::fs::remove_file(cas.join(h)) {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(blob = %h, "sweep: could not remove: {e}");
+                false
+            }
+        })
+        .collect();
+    if !swept.is_empty() {
+        info!(
+            swept = swept.len(),
+            "dropped CAS blobs no action result reaches"
+        );
+    }
+    swept
+}
+
+fn unreachable_cas(root: &Path, keep: &HashSet<String>) -> Option<Vec<String>> {
     let mut trees = HashMap::new();
     let mut reachable: HashSet<String> = HashSet::new();
     let acs = list(root, EntryKind::AC);
@@ -40,8 +57,13 @@ pub(crate) fn unreachable_cas(
             return None;
         }
         let path = root.join(EntryKind::AC.path_segment()).join(&ac.hash);
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue; // evicted since listing; it names nothing that must stay
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                info!(ac = %ac.hash, "sweep skipped: cannot read an action result: {e}");
+                return None;
+            }
         };
         let traced = ActionResult::decode(bytes.as_slice())
             .ok()
@@ -58,7 +80,6 @@ pub(crate) fn unreachable_cas(
             .into_iter()
             .filter(|e| is_hash(&e.hash))
             .filter(|e| !reachable.contains(&e.hash) && !keep.contains(&e.hash))
-            .filter(|e| e.mtime < older_than)
             .map(|e| e.hash)
             .collect(),
     )
