@@ -66,8 +66,10 @@ impl DiskBackend {
         // Scan existing files to populate LRU cache
         let lru_capacity = std::num::NonZeroUsize::new(lru_capacity.max(1)).unwrap();
         let mut lru: LruCache<String, u64> = LruCache::new(lru_capacity);
-        let mut total_size: u64 = 0;
 
+        // Oldest first, so the LRU starts in recency order instead of directory order (which
+        // would make every action result older than every blob).
+        let mut found: Vec<(std::time::SystemTime, String, u64)> = Vec::new();
         for kind in &["AC", "CAS"] {
             let dir = root.join(kind);
             if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
@@ -79,21 +81,26 @@ impl DiskBackend {
                         continue;
                     }
                     if let Ok(meta) = tokio::fs::metadata(&path).await {
-                        let size = meta.len();
                         let key = format!(
                             "{}/{}",
                             kind,
                             path.file_name().unwrap_or_default().to_string_lossy()
                         );
-                        total_size += size;
-                        // Beyond capacity the oldest key is dropped: delete its file so it
-                        // is neither immortal nor counted against `max_size`.
-                        if let Some((old_key, old_size)) = lru.push(key, size) {
-                            let _ = tokio::fs::remove_file(root.join(&old_key)).await;
-                            total_size = total_size.saturating_sub(old_size);
-                        }
+                        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                        found.push((mtime, key, meta.len()));
                     }
                 }
+            }
+        }
+        found.sort();
+        let mut total_size: u64 = 0;
+        for (_, key, size) in found {
+            total_size += size;
+            // Beyond capacity the oldest key is dropped: delete its file so it
+            // is neither immortal nor counted against `max_size`.
+            if let Some((old_key, old_size)) = lru.push(key, size) {
+                let _ = tokio::fs::remove_file(root.join(&old_key)).await;
+                total_size = total_size.saturating_sub(old_size);
             }
         }
 
@@ -533,6 +540,34 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn a_reopened_store_evicts_by_age_not_by_directory() {
+        let dir = TempDir::new().unwrap();
+        let (ac, cas) = ("a".repeat(64), "b".repeat(64));
+        let now = std::time::SystemTime::now();
+        for (sub, name, age) in [("AC", &ac, 10), ("CAS", &cas, 100)] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+            let f = std::fs::File::create(dir.path().join(sub).join(name)).unwrap();
+            f.set_len(400).unwrap();
+            f.set_modified(now - std::time::Duration::from_secs(age))
+                .unwrap();
+        }
+        let backend = DiskBackend::new(dir.path().to_path_buf(), 1000)
+            .await
+            .unwrap();
+        put_bytes(&backend, EntryKind::CAS, &[7u8; 400]).await;
+        assert!(backend
+            .contains(EntryKind::AC, &ac, -1)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(backend
+            .contains(EntryKind::CAS, &cas, -1)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
