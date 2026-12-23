@@ -99,7 +99,10 @@ fn tree_files(root: &Path, hash: &str) -> Option<Vec<String>> {
         .chain(tree.children.iter())
         .flat_map(|d| d.files.iter())
     {
-        let d = f.digest.as_ref().filter(|d| d.size_bytes > 0)?;
+        let d = f.digest.as_ref()?;
+        if d.size_bytes == 0 {
+            continue; // the empty blob is never stored
+        }
         if !is_hash(&d.hash) {
             return None;
         }
@@ -110,8 +113,9 @@ fn tree_files(root: &Path, hash: &str) -> Option<Vec<String>> {
 
 /// If the store under `root` holds more than `max_bytes` (0 = unbounded), keeps complete actions
 /// newest first until about 90% of it is used and deletes the rest. Blobs no action names are
-/// kept only if room is left. An action result with an output that is not local is dropped.
-pub(crate) fn trim_to_budget(root: &Path, max_bytes: u64) -> TrimStats {
+/// kept only if room is left. Hashes in `protect` (blobs waiting for their first upload) are
+/// never deleted. An action result with an output that is not local is dropped.
+pub(crate) fn trim_to_budget(root: &Path, max_bytes: u64, protect: &HashSet<String>) -> TrimStats {
     let mut stats = TrimStats::default();
     let mut cas: HashMap<String, Entry> = list(root, EntryKind::CAS)
         .into_iter()
@@ -173,13 +177,16 @@ pub(crate) fn trim_to_budget(root: &Path, max_bytes: u64) -> TrimStats {
             false
         }
     };
-    for ac in acs.iter().filter(|a| !keep_acs.contains(&a.hash)) {
+    for ac in acs
+        .iter()
+        .filter(|a| !keep_acs.contains(&a.hash) && !protect.contains(&a.hash))
+    {
         remove(EntryKind::AC, &ac.hash);
     }
     for h in cas
         .drain()
         .map(|(h, _)| h)
-        .filter(|h| !keep_cas.contains(h))
+        .filter(|h| !keep_cas.contains(h) && !protect.contains(h))
     {
         stats.dropped_blobs += remove(EntryKind::CAS, &h) as u64;
     }
@@ -244,8 +251,14 @@ mod tests {
         let d = tempfile::TempDir::new().unwrap();
         let o = blob(d.path(), "a", 100, 5);
         action(d.path(), "x", &[(&o, 100)], 5);
-        assert_eq!(trim_to_budget(d.path(), 1000), TrimStats::default());
-        assert_eq!(trim_to_budget(d.path(), 0), TrimStats::default());
+        assert_eq!(
+            trim_to_budget(d.path(), 1000, &HashSet::new()),
+            TrimStats::default()
+        );
+        assert_eq!(
+            trim_to_budget(d.path(), 0, &HashSet::new()),
+            TrimStats::default()
+        );
         assert!(has(d.path(), EntryKind::CAS, &o));
     }
 
@@ -258,7 +271,7 @@ mod tests {
         let old = action(r, "old", &[(&o1, 400), (&o2, 400)], 90);
         let new = action(r, "new", &[(&n1, 400), (&n2, 400)], 10);
         // Room for one action (about 900 bytes of 990), not two.
-        let s = trim_to_budget(r, 1100);
+        let s = trim_to_budget(r, 1100, &HashSet::new());
         assert_eq!(
             (s.kept_actions, s.dropped_actions, s.dropped_blobs),
             (1, 1, 2)
@@ -290,7 +303,7 @@ mod tests {
         let oldest = action(r, "oldest", &[(&big, 3000)], 90);
         // The two sharing actions need about 6.3 KB if the shared blob is counted once (7.3 KB
         // if twice); the budget is 6.75 KB, so the oldest action goes.
-        let s = trim_to_budget(r, 7500);
+        let s = trim_to_budget(r, 7500, &HashSet::new());
         assert_eq!(s.kept_actions, 2, "{s:?}");
         assert!(has(r, EntryKind::AC, &one) && has(r, EntryKind::AC, &two));
         assert!(!has(r, EntryKind::AC, &oldest) && !has(r, EntryKind::CAS, &big));
@@ -303,8 +316,69 @@ mod tests {
         let o = blob(r, "o", 600, 10);
         let ghost = "e".repeat(64);
         let broken = action(r, "broken", &[(&o, 600), (&ghost, 50)], 1);
-        let s = trim_to_budget(r, 500);
+        let s = trim_to_budget(r, 500, &HashSet::new());
         assert!(!has(r, EntryKind::AC, &broken));
         assert_eq!(s.kept_actions, 0);
+    }
+
+    #[test]
+    fn an_action_with_an_output_directory_holding_an_empty_file_is_kept() {
+        use bazel_cache_proxy_core::proto::reapi::{Directory, FileNode, OutputDirectory};
+        let d = tempfile::TempDir::new().unwrap();
+        let r = d.path();
+        let (f1, f2) = (blob(r, "f1", 300, 5), blob(r, "f2", 300, 5));
+        let file = |h: &str, n: i64| FileNode {
+            name: "f".into(),
+            digest: Some(CasDigest {
+                hash: h.into(),
+                size_bytes: n,
+            }),
+            ..Default::default()
+        };
+        let tree = Tree {
+            root: Some(Directory {
+                files: vec![file(&f1, 300), file(&"0".repeat(64), 0)],
+                ..Default::default()
+            }),
+            children: vec![Directory {
+                files: vec![file(&f2, 300)],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+        let th = format!("{:x}", Sha256::digest(&tree));
+        write(r, EntryKind::CAS, &th, &tree, 5);
+        let ar = ActionResult {
+            output_directories: vec![OutputDirectory {
+                path: "d".into(),
+                tree_digest: Some(CasDigest {
+                    hash: th.clone(),
+                    size_bytes: tree.len() as i64,
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let k = format!("{:x}", Sha256::digest(b"dir"));
+        write(r, EntryKind::AC, &k, &ar.encode_to_vec(), 5);
+        let filler = blob(r, "filler", 2000, 50);
+        let s = trim_to_budget(r, 1500, &HashSet::new());
+        assert_eq!(s.kept_actions, 1, "{s:?}");
+        assert!(
+            has(r, EntryKind::CAS, &f1)
+                && has(r, EntryKind::CAS, &f2)
+                && has(r, EntryKind::CAS, &th)
+        );
+        assert!(!has(r, EntryKind::CAS, &filler));
+    }
+
+    #[test]
+    fn protected_blobs_are_never_deleted() {
+        let d = tempfile::TempDir::new().unwrap();
+        let r = d.path();
+        let keep = blob(r, "k", 2000, 50);
+        let s = trim_to_budget(r, 500, &HashSet::from([keep.clone()]));
+        assert_eq!(s.dropped_blobs, 0);
+        assert!(has(r, EntryKind::CAS, &keep));
     }
 }

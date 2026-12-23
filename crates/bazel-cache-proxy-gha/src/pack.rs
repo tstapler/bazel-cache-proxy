@@ -329,7 +329,8 @@ impl PackBackend {
         // whole actions rather than let eviction pick blobs one at a time.
         {
             let (root, max) = (cfg.root.clone(), cfg.max_local_bytes);
-            tokio::task::spawn_blocking(move || crate::trim::trim_to_budget(&root, max))
+            let protect: HashSet<String> = state.new_blobs.iter().map(|b| b.1.clone()).collect();
+            tokio::task::spawn_blocking(move || crate::trim::trim_to_budget(&root, max, &protect))
                 .await
                 .map_err(|e| CacheError::Internal(e.to_string()))?;
         }
@@ -406,6 +407,8 @@ impl PackBackend {
         // Downloads run in spawned tasks ahead of the unpacker, which applies packs in manifest
         // order (oldest first, so a later AC rewrite wins). The window is bounded by count and
         // by pack size so scratch disk stays small; nothing is held in memory.
+        let restore_epoch = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(manifest.packs.len() as u64 + 1);
         let mut todo = manifest.packs.iter().cloned().peekable();
         let mut pending: VecDeque<(PackRef, AbortOnDrop<FetchResult>)> = VecDeque::new();
         loop {
@@ -422,9 +425,26 @@ impl PackBackend {
             match fetched {
                 Ok(Some(tmp)) => {
                     let root = cfg.root.clone();
-                    let n = tokio::task::spawn_blocking(move || unpack_file(&root, tmp.path()))
-                        .await
-                        .map_err(|e| CacheError::Internal(e.to_string()))?;
+                    // Packs apply oldest first; stamp their files in that order so the store
+                    // keeps a recency (the unpack time would be the same for all of them).
+                    let stamp = restore_epoch
+                        + std::time::Duration::from_secs(
+                            r.packs.len() as u64 + r.dropped.len() as u64,
+                        );
+                    let n = tokio::task::spawn_blocking(move || {
+                        let stats = unpack_file(&root, tmp.path())?;
+                        for (k, h) in &stats.written {
+                            if let Ok(f) = std::fs::File::options()
+                                .write(true)
+                                .open(root.join(k.path_segment()).join(h))
+                            {
+                                let _ = f.set_modified(stamp);
+                            }
+                        }
+                        Ok(stats)
+                    })
+                    .await
+                    .map_err(|e| CacheError::Internal(e.to_string()))?;
                     match n {
                         Ok(stats) => {
                             r.blobs += stats.written.len() as u64;
