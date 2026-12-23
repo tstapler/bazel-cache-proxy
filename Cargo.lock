@@ -369,6 +369,8 @@ dependencies = [
  "bytes",
  "futures",
  "lru",
+ "prost",
+ "serde",
  "sha2",
  "tempfile",
  "thiserror 2.0.21",

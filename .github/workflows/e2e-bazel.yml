@@ -74,6 +74,7 @@ jobs:
           - 11-incomplete-rewrite
           - 12-staggered-visibility
           - 13-restore-over-limit
+          - 14-value-eviction
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false }
