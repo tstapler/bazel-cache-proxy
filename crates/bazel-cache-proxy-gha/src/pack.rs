@@ -4551,6 +4551,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cas_only_blob_beside_action_results_is_swept_and_looks_like_a_plain_miss() {
+        let t = Arc::new(FakeTransport::default());
+        let (_, orphan) = publish_reachable_and_orphan(&t).await;
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(sweep_cfg(&d, "2-1"), t.clone())
+            .await
+            .unwrap();
+        // Neither error: Bazel sees a missing blob and uploads it again.
+        assert_eq!(b.contains(EntryKind::CAS, &orphan, -1).await.unwrap(), None);
+        assert!(b.get(EntryKind::CAS, &orphan, -1).await.unwrap().is_none());
+        let again = put(&b, EntryKind::CAS, b"nobody names me").await;
+        assert_eq!(again, orphan);
+        assert!(read(&b, EntryKind::CAS, &orphan).await.is_some());
+    }
+
+    #[tokio::test]
     async fn a_read_only_run_keeps_its_blobs() {
         let t = Arc::new(FakeTransport::default());
         let (_, orphan) = publish_reachable_and_orphan(&t).await;
