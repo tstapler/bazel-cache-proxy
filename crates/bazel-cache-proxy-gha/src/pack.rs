@@ -48,16 +48,11 @@ const MAX_BLOB_BYTES_CAP: u64 = 2 << 30;
 const TMP_DIR: &str = ".pack-tmp";
 /// Waits before each visibility probe of a just-saved entry. The service can lag several
 /// seconds between a finalized save and a lookup that finds it (stapler-squad run 51246328439
-/// lost a pack to a ~1.85s window), so the tail is long; the shared `Budget` still bounds it.
+/// lost a pack to a ~1.85s window), so the tail is long; the flush cutoff still bounds it.
 const VISIBILITY_BACKOFF_MS: [u64; 8] = [0, 100, 250, 500, 1000, 2000, 4000, 8000];
 /// Probes of packs already published (restored or base chain): an evicted one is simply gone,
-/// so it gets the short wait and must not eat the budget that just-saved packs need.
+/// so it gets the short wait.
 const EXISTING_PACK_BACKOFF_MS: [u64; 5] = [0, 100, 250, 500, 1000];
-/// Total time one flush may spend waiting for packs to become visible, so a service that has
-/// lost entries cannot stall shutdown (once it is spent only the immediate probe runs).
-const VISIBILITY_BUDGET: std::time::Duration = std::time::Duration::from_secs(25);
-/// A re-save needs at least this much budget left for its own visibility probes.
-const RESAVE_MIN_REMAINING: std::time::Duration = std::time::Duration::from_secs(3);
 /// Tree blobs above this are not read to vet an action result; it is not persisted.
 const TREE_READ_CAP: u64 = 64 << 20;
 /// A deferred action result is retried this many flushes, then forgotten.
@@ -1402,36 +1397,15 @@ fn not_visible(key: &str) -> CacheError {
     ))
 }
 
-/// Bounds the total time a flush spends sleeping for entries to become visible. The allowance
-/// is spent only while waiting (not from when the flush began), so a long upload phase does not
-/// use it up; the flush cutoff, when there is one, is the other bound.
-struct Budget {
-    spent_ms: std::sync::atomic::AtomicU64,
-    cutoff: Option<tokio::time::Instant>,
-}
+/// Where visibility waiting must stop so the action-result pack and the manifest still fit
+/// before the hard flush cutoff (the same instant CAS uploads stop at). `None`: no cutoff.
+struct Budget(Option<tokio::time::Instant>);
 
 impl Budget {
-    fn new(cutoff: Option<tokio::time::Instant>) -> Self {
-        Self {
-            spent_ms: std::sync::atomic::AtomicU64::new(0),
-            cutoff,
-        }
-    }
-    /// Time until the hard cutoff (`None` without one).
-    fn until_cutoff(&self) -> Option<std::time::Duration> {
-        self.cutoff
-            .map(|c| c.saturating_duration_since(tokio::time::Instant::now()))
-    }
-    fn remaining(&self) -> std::time::Duration {
-        let spent = std::time::Duration::from_millis(
-            self.spent_ms.load(std::sync::atomic::Ordering::Relaxed),
-        );
-        let left = VISIBILITY_BUDGET.saturating_sub(spent);
-        self.until_cutoff().map_or(left, |c| left.min(c))
-    }
-    fn spend(&self, d: std::time::Duration) {
-        self.spent_ms
-            .fetch_add(d.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    fn room(&self) -> std::time::Duration {
+        self.0.map_or(std::time::Duration::MAX, |t| {
+            t.saturating_duration_since(tokio::time::Instant::now())
+        })
     }
 }
 
@@ -1495,7 +1469,7 @@ impl PackBackend {
     }
 
     /// Polls with a short bounded backoff: a just-saved entry can be briefly not visible.
-    /// A failing probe is `Unknown` at once, and the shared `budget` caps the total waiting.
+    /// A failing probe is `Unknown` at once, and `budget` stops the waiting before the flush cutoff's reserve.
     async fn wait_visible(&self, key: &str, budget: &Budget) -> Visibility {
         self.wait_visible_on(key, budget, &VISIBILITY_BACKOFF_MS)
             .await
@@ -1504,12 +1478,11 @@ impl PackBackend {
     async fn wait_visible_on(&self, key: &str, budget: &Budget, schedule: &[u64]) -> Visibility {
         for &ms in schedule {
             if ms > 0 {
-                let wait = std::time::Duration::from_millis(ms).min(budget.remaining());
+                let wait = std::time::Duration::from_millis(ms).min(budget.room());
                 if wait.is_zero() {
                     break;
                 }
                 tokio::time::sleep(wait).await;
-                budget.spend(wait);
             }
             match self.transport.exists(key).await {
                 Ok(true) => return Visibility::Yes,
@@ -1925,15 +1898,11 @@ impl PackBackend {
         let save_took = saved_at.elapsed();
         // The manifest must never name a pack the service does not serve back.
         if self.wait_visible(&key, budget).await == Visibility::No {
-            // Save once more under a fresh key rather than drop the pack, but only if the budget
-            // and the flush cutoff leave room for a repeat of the first save plus its probes: a
-            // re-save cut off by the shutdown timeout would lose the whole flush's manifest.
-            let need = save_took * 2 + RESAVE_MIN_REMAINING;
-            if budget.remaining() < RESAVE_MIN_REMAINING
-                || budget
-                    .until_cutoff()
-                    .is_some_and(|c| c < need + CUTOFF_RESERVE)
-            {
+            // Save once more under a fresh key rather than drop the pack, but only if the time
+            // before the cutoff reserve fits another save plus a full wait: a re-save cut off by
+            // the shutdown timeout would lose the whole flush's manifest.
+            let full_wait = std::time::Duration::from_millis(VISIBILITY_BACKOFF_MS.iter().sum());
+            if budget.room() < save_took + full_wait {
                 return Err(not_visible(&key));
             }
             // The first entry stays behind unreferenced; the service evicts unused entries.
@@ -1981,7 +1950,7 @@ impl PackBackend {
             self.cfg.blob_limit(),
             self.cfg.max_packs,
         );
-        let budget = Budget::new(cutoff);
+        let mut budget = Budget(None);
         let mut deadline =
             (!self.cfg.flush_deadline.is_zero()).then(|| started + self.cfg.flush_deadline);
         if let Some(c) = cutoff {
@@ -1989,6 +1958,7 @@ impl PackBackend {
             let left = c.saturating_duration_since(tokio::time::Instant::now());
             let stop = c - CUTOFF_RESERVE.min(left / 4);
             deadline = Some(deadline.map_or(stop, |d| d.min(stop)));
+            budget = Budget(Some(stop));
         }
         let margin = cutoff.map_or(AC_PACK_MIN_REMAINING, |c| {
             AC_PACK_MIN_REMAINING.min(c.saturating_duration_since(tokio::time::Instant::now()) / 8)
@@ -3464,11 +3434,14 @@ mod tests {
             .filter(|k| k.contains("-pack-"))
             .count();
         assert_eq!(packs, 2, "one save plus exactly one re-save");
-        assert!(t0.elapsed() <= VISIBILITY_BUDGET + std::time::Duration::from_secs(1));
-        match outcome {
-            Err(_) => {}
-            Ok(r) => assert_eq!(r.packs_failed, 1),
-        }
+        // Two full waits (2 x 15.85s) plus the saves.
+        assert!(
+            t0.elapsed() <= std::time::Duration::from_secs(33),
+            "{:?}",
+            t0.elapsed()
+        );
+        let msg = format!("{outcome:?}");
+        assert!(msg.contains("not visible"), "{msg}");
         assert!(!t
             .entries
             .lock()
@@ -3565,10 +3538,46 @@ mod tests {
         let d = TempDir::new().unwrap();
         let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
         put(&b, EntryKind::CAS, b"x").await;
-        // After the first save and wait, 39s remain: room for a 5s re-save, not for the reserve.
-        let cutoff = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        // Waiting stops at 37.5s (cutoff minus the reserve); after the first save and wait 16.6s
+        // are left, short of another 5s save plus a 15.85s wait.
+        let cutoff = tokio::time::Instant::now() + std::time::Duration::from_secs(50);
         let _ = b.flush_by(Some(cutoff)).await;
         assert_eq!(pack_saves(&t), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn visibility_waits_never_run_a_flush_past_its_cutoff() {
+        let t = Arc::new(FakeTransport {
+            save_delay: Some(std::time::Duration::from_secs(11)),
+            ..Default::default()
+        });
+        let d = TempDir::new().unwrap();
+        let mut c = cfg(&d, "1-1");
+        c.max_packs = 64;
+        let b = PackBackend::open(c, t.clone()).await.unwrap();
+        for i in 0..40u8 {
+            let mut blob = noise(700 * 1024);
+            blob[0] = i;
+            put(&b, EntryKind::CAS, &blob).await;
+        }
+        let start = tokio::time::Instant::now();
+        let cutoff = start + std::time::Duration::from_secs(290);
+        // Probes begin to miss only late in the flush, as a service falling behind would.
+        let probe = tokio::spawn({
+            let t = t.clone();
+            async move {
+                tokio::time::sleep(std::time::Duration::from_secs(240)).await;
+                t.exists_misses
+                    .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let _ = b.flush_by(Some(cutoff)).await;
+        probe.abort();
+        assert!(
+            start.elapsed() <= std::time::Duration::from_secs(290),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -4423,9 +4432,9 @@ mod tests {
         put(&a, EntryKind::CAS, b"new").await;
         let t0 = tokio::time::Instant::now();
         a.flush().await.unwrap();
-        // Ten gone packs at 1.85s each would be 18.5s unbounded.
+        // Each gone pack costs the 1.85s short schedule, never the 15.85s one.
         assert!(
-            t0.elapsed() < VISIBILITY_BUDGET + std::time::Duration::from_secs(1),
+            t0.elapsed() < std::time::Duration::from_secs(21),
             "{:?}",
             t0.elapsed()
         );
