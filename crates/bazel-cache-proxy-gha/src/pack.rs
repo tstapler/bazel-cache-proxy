@@ -97,6 +97,8 @@ pub struct PackConfig {
     pub max_packs: usize,
     /// When false the cache is restored but never published (e.g. pull requests).
     pub upload: bool,
+    /// On a rewrite, leave out restored CAS blobs no action result reaches (see `sweep`).
+    pub sweep_unreachable: bool,
     /// Longest one flush spends uploading packs; the rest stays pending for the next flush.
     /// Zero means no limit.
     pub flush_deadline: std::time::Duration,
@@ -253,6 +255,30 @@ pub struct PackBackend {
     /// Recent verdicts on action results: hash -> (file mtime, when decided, dangling, counted).
     ac_verdicts: std::sync::Mutex<HashMap<String, AcVerdictEntry>>,
     ac_verdict_ttl_ms: std::sync::atomic::AtomicU64,
+    /// Blobs with an older mtime came from the restored chain (see `open`).
+    opened_at: std::time::SystemTime,
+    /// CAS blobs a client looked up or read this run; a rewrite never sweeps them, since the
+    /// action result that will name them may not have been uploaded yet.
+    touched: std::sync::Mutex<Touched>,
+}
+
+/// Bounded so a very long run cannot grow it without limit; past the bound sweeping stops.
+const TOUCHED_CAP: usize = 1_000_000;
+
+#[derive(Default)]
+struct Touched {
+    hashes: HashSet<String>,
+    overflowed: bool,
+}
+
+impl Touched {
+    fn note(&mut self, hash: &str) {
+        if self.hashes.len() >= TOUCHED_CAP {
+            self.overflowed = true;
+        } else if !self.hashes.contains(hash) {
+            self.hashes.insert(hash.to_string());
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -335,7 +361,12 @@ impl PackBackend {
                 .map_err(|e| CacheError::Internal(e.to_string()))?;
         }
         let local = DiskBackend::new(cfg.root.clone(), cfg.max_local_bytes).await?;
+        // Restored files are stamped 2 s or more before the restore ends, files written from now
+        // on are not older than this (1 s of slack for the coarse kernel clock).
+        let opened_at = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
         Ok(Self {
+            opened_at,
+            touched: Default::default(),
             local,
             transport,
             cfg,
@@ -1253,7 +1284,11 @@ impl StorageBackend for PackBackend {
         if kind == EntryKind::AC && matches!(self.check_ac(hash).await?, AcCheck::Dangling) {
             return Ok(None);
         }
-        self.local.contains(kind, hash, size).await
+        let found = self.local.contains(kind, hash, size).await?;
+        if found.is_some() && kind == EntryKind::CAS {
+            self.touched.lock().unwrap().note(hash);
+        }
+        Ok(found)
     }
 
     async fn get(
@@ -1274,7 +1309,11 @@ impl StorageBackend for PackBackend {
                 AcCheck::Servable(None) => {}
             }
         }
-        self.local.get(kind, hash, size).await
+        let found = self.local.get(kind, hash, size).await?;
+        if found.is_some() && kind == EntryKind::CAS {
+            self.touched.lock().unwrap().note(hash);
+        }
+        Ok(found)
     }
 
     async fn put(
@@ -1288,6 +1327,9 @@ impl StorageBackend for PackBackend {
         let existed =
             kind == EntryKind::CAS && self.local.contains(kind, hash, -1).await?.is_some();
         self.local.put(kind, hash, logical_size, data).await?;
+        if existed {
+            self.touched.lock().unwrap().note(hash);
+        }
         if !existed {
             self.state
                 .lock()
@@ -1634,9 +1676,25 @@ impl PackBackend {
         &self,
         foreign: &[PackRef],
         keep_local_ac: &HashSet<String>,
+        taken: &HashSet<(EntryKind, String)>,
+        report: &mut FlushReport,
     ) -> Result<(HashSet<String>, Plan, Blobs), CacheError> {
         let absorbed = self.absorb(foreign, keep_local_ac).await;
-        let quarantined = self.state.lock().await.quarantine_set();
+        let (quarantined, spared) = {
+            let mut st = self.state.lock().await;
+            let q = st.quarantine_set();
+            // Waiting for their first upload, or about to be: never swept.
+            let spared: HashSet<String> = st
+                .new_blobs
+                .iter()
+                .chain(q.iter())
+                .chain(taken.iter())
+                .chain(st.quarantined.keys())
+                .map(|b| b.1.clone())
+                .collect();
+            (q, spared)
+        };
+        self.sweep_unreachable(spared, report).await?;
         let (root, max_pack, max_blob) = (
             self.cfg.root.clone(),
             self.cfg.max_pack_bytes,
@@ -1663,6 +1721,43 @@ impl PackBackend {
         .await
         .map_err(|e| CacheError::Internal(e.to_string()))?;
         Ok((absorbed, chunks, deferred))
+    }
+
+    /// Deletes restored CAS blobs that no action result reaches, so the rewrite does not
+    /// republish them. `spared` is everything pending upload; see [`crate::sweep`] for the rest.
+    async fn sweep_unreachable(
+        &self,
+        mut spared: HashSet<String>,
+        report: &mut FlushReport,
+    ) -> Result<(), CacheError> {
+        if !self.cfg.sweep_unreachable {
+            return Ok(());
+        }
+        {
+            let t = self.touched.lock().unwrap();
+            if t.overflowed {
+                return Ok(());
+            }
+            spared.extend(t.hashes.iter().cloned());
+        }
+        let (root, opened_at) = (self.cfg.root.clone(), self.opened_at);
+        let doomed = tokio::task::spawn_blocking(move || {
+            crate::sweep::unreachable_cas(&root, &spared, opened_at)
+        })
+        .await
+        .map_err(|e| CacheError::Internal(e.to_string()))?
+        .unwrap_or_default();
+        for h in &doomed {
+            self.local.delete(EntryKind::CAS, h).await?;
+        }
+        if !doomed.is_empty() {
+            info!(
+                swept = doomed.len(),
+                "dropped CAS blobs no action result reaches from the rewrite"
+            );
+        }
+        report.blobs_swept += doomed.len() as u64;
+        Ok(())
     }
 
     /// Saves under `key`, or under `key-a1`, `key-a2` when the service says it exists. Keys are
@@ -2115,7 +2210,9 @@ impl PackBackend {
         };
         let mut uploaded: Vec<PackRef>;
         if compact {
-            let (absorbed, plan, d) = self.rewrite_plan(&foreign, &keep_ac).await?;
+            let (absorbed, plan, d) = self
+                .rewrite_plan(&foreign, &keep_ac, taken, &mut report)
+                .await?;
             deferred.extend(d);
             // The chain may not list more than max_packs; packs are newest-first, so the
             // oldest blobs are the ones left out.
@@ -2250,7 +2347,9 @@ impl PackBackend {
                     // Switching to a rewrite: the packs merged at plan time were never unpacked.
                     foreign.iter().chain(seen.iter()).cloned().collect()
                 };
-                let (absorbed, plan, d) = self.rewrite_plan(&to_absorb, &keep_ac).await?;
+                let (absorbed, plan, d) = self
+                    .rewrite_plan(&to_absorb, &keep_ac, taken, &mut report)
+                    .await?;
                 deferred.extend(d);
                 if !compact {
                     compact = true;
@@ -2494,6 +2593,7 @@ mod tests {
             max_blob_bytes: 0,
             max_packs: 8,
             upload: true,
+            sweep_unreachable: false,
             flush_deadline: std::time::Duration::ZERO,
             run_id: run.into(),
         }
@@ -4462,6 +4562,169 @@ mod tests {
             .await
             .new_blobs
             .contains(&(EntryKind::AC, ac_hash)));
+    }
+
+    // ---- mark and sweep ----
+
+    fn sweep_cfg(d: &TempDir, run: &str) -> PackConfig {
+        PackConfig {
+            sweep_unreachable: true,
+            ..cfg(d, run)
+        }
+    }
+
+    /// Publishes: an action reaching two files, one by stdout and one through a tree, plus an
+    /// orphan no action result names. Returns (reachable hashes, orphan hash).
+    async fn publish_reachable_and_orphan(t: &Arc<FakeTransport>) -> (Vec<String>, String) {
+        let d = TempDir::new().unwrap();
+        let a = PackBackend::open(sweep_cfg(&d, "1-1"), t.clone())
+            .await
+            .unwrap();
+        let out = put(&a, EntryKind::CAS, b"output file").await;
+        let log = put(&a, EntryKind::CAS, b"stdout text").await;
+        let leaf = put(&a, EntryKind::CAS, b"tree leaf").await;
+        let tree = tree_with(&[(&leaf, 9)], &[]);
+        let tree_h = put(&a, EntryKind::CAS, &tree).await;
+        let orphan = put(&a, EntryKind::CAS, b"nobody names me").await;
+        let ar = ActionResult {
+            output_files: vec![output_file(&out, 11)],
+            stdout_digest: digest(&log, 11),
+            output_directories: vec![bazel_cache_proxy_core::proto::reapi::OutputDirectory {
+                path: "d".into(),
+                tree_digest: digest(&tree_h, tree.len()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        put_raw(&a, EntryKind::AC, "act", ar.encode_to_vec()).await;
+        a.flush().await.unwrap();
+        (vec![out, log, leaf, tree_h], orphan)
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_leaves_out_blobs_no_action_result_reaches() {
+        let t = Arc::new(FakeTransport::default());
+        let (reachable, orphan) = publish_reachable_and_orphan(&t).await;
+        assert!(
+            survives(&t, EntryKind::CAS, &orphan).await,
+            "published by the first flush"
+        );
+
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(sweep_cfg(&d, "2-1"), t.clone())
+            .await
+            .unwrap();
+        put(&b, EntryKind::CAS, b"new this run").await;
+        b.state.lock().await.force_compact = true;
+        let r = b.flush().await.unwrap();
+        assert!(r.compacted);
+        assert_eq!(r.blobs_swept, 1);
+
+        assert!(
+            !survives(&t, EntryKind::CAS, &orphan).await,
+            "orphan left in the chain"
+        );
+        for h in &reachable {
+            assert!(
+                survives(&t, EntryKind::CAS, h).await,
+                "reachable blob {h} lost"
+            );
+        }
+        assert!(
+            read(&b, EntryKind::CAS, &orphan).await.is_none(),
+            "orphan still on local disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_append_only_flush_sweeps_nothing() {
+        let t = Arc::new(FakeTransport::default());
+        let (_, orphan) = publish_reachable_and_orphan(&t).await;
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(sweep_cfg(&d, "2-1"), t.clone())
+            .await
+            .unwrap();
+        put(&b, EntryKind::CAS, b"new this run").await;
+        let r = b.flush().await.unwrap();
+        assert!(!r.compacted && r.blobs_swept == 0);
+        assert!(survives(&t, EntryKind::CAS, &orphan).await);
+    }
+
+    #[tokio::test]
+    async fn blobs_written_or_read_this_run_are_not_swept_before_their_action_result_arrives() {
+        let t = Arc::new(FakeTransport::default());
+        let (_, restored_orphan) = publish_reachable_and_orphan(&t).await;
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(sweep_cfg(&d, "2-1"), t.clone())
+            .await
+            .unwrap();
+        // Uploaded and flushed already, its action result still on the way.
+        let early = put(&b, EntryKind::CAS, b"early output").await;
+        b.flush().await.unwrap();
+        // Looked up by Bazel (FindMissingBlobs) just before it uploads the action result.
+        assert!(b
+            .contains(EntryKind::CAS, &restored_orphan, -1)
+            .await
+            .unwrap()
+            .is_some());
+        // Pending its first upload.
+        let pending = put(&b, EntryKind::CAS, b"pending output").await;
+        b.state.lock().await.force_compact = true;
+        let r = b.flush().await.unwrap();
+        assert!(r.compacted);
+        assert_eq!(r.blobs_swept, 0);
+        for h in [&early, &restored_orphan, &pending] {
+            assert!(survives(&t, EntryKind::CAS, h).await, "{h} swept");
+        }
+    }
+
+    #[tokio::test]
+    async fn blobs_queued_for_their_first_upload_survive_a_rewrite_even_if_restored() {
+        let t = Arc::new(FakeTransport::default());
+        let (pack, salvaged) = poisoned_pack();
+        seed(&t, "t-pack-x-f1-0", pack);
+        seed_manifest(&t, "t-manifest-x-f1", &["t-pack-x-f1-0"]);
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(sweep_cfg(&d, "1-1"), t.clone())
+            .await
+            .unwrap();
+        // Unpacked from a pack that was then dropped: queued, no action result names it.
+        assert!(b
+            .state
+            .lock()
+            .await
+            .new_blobs
+            .iter()
+            .any(|x| x.1 == salvaged));
+        b.state.lock().await.force_compact = true;
+        let r = b.flush().await.unwrap();
+        assert_eq!(r.blobs_swept, 0);
+        assert!(survives(&t, EntryKind::CAS, &salvaged).await);
+    }
+
+    #[tokio::test]
+    async fn an_action_result_that_cannot_be_traced_disables_the_sweep() {
+        let t = Arc::new(FakeTransport::default());
+        let (_, orphan) = publish_reachable_and_orphan(&t).await;
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(sweep_cfg(&d, "2-1"), t.clone())
+            .await
+            .unwrap();
+        // Its tree is not in the store, so the files it names are unknown.
+        let missing_tree = "e".repeat(64);
+        let ar = ActionResult {
+            output_directories: vec![bazel_cache_proxy_core::proto::reapi::OutputDirectory {
+                path: "d".into(),
+                tree_digest: digest(&missing_tree, 10),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        put_raw(&b, EntryKind::AC, "untraceable", ar.encode_to_vec()).await;
+        b.state.lock().await.force_compact = true;
+        let r = b.flush().await.unwrap();
+        assert_eq!(r.blobs_swept, 0);
+        assert!(survives(&t, EntryKind::CAS, &orphan).await);
     }
 
     // ---- publish timing and errors ----

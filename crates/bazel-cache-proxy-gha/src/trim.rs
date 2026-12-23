@@ -25,13 +25,13 @@ pub(crate) struct TrimStats {
     pub dropped_blobs: u64,
 }
 
-struct Entry {
-    hash: String,
-    size: u64,
-    mtime: SystemTime,
+pub(crate) struct Entry {
+    pub hash: String,
+    pub size: u64,
+    pub mtime: SystemTime,
 }
 
-fn list(root: &Path, kind: EntryKind) -> Vec<Entry> {
+pub(crate) fn list(root: &Path, kind: EntryKind) -> Vec<Entry> {
     let Ok(rd) = std::fs::read_dir(root.join(kind.path_segment())) else {
         return Vec::new();
     };
@@ -60,7 +60,7 @@ fn add(out: &mut Vec<String>, d: &Option<CasDigest>) -> Option<()> {
 
 /// Every non-empty CAS blob `bytes` (an action result) needs, or `None` if it cannot be listed
 /// (undecodable, a name that is not a hash, or an unreadable or oversized tree).
-fn referenced(
+pub(crate) fn referenced(
     root: &Path,
     bytes: &[u8],
     trees: &mut HashMap<String, Option<Vec<String>>>,

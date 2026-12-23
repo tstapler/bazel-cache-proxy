@@ -99,6 +99,9 @@ pub struct GhaConfig {
     /// Publish new blobs on flush. `BAZEL_CACHE_PROXY_UPLOAD=false` overrides to false.
     #[serde(default = "default_true")]
     pub upload: bool,
+    /// On a rewrite, drop restored CAS blobs that no action result reaches.
+    #[serde(default = "default_true")]
+    pub sweep_unreachable: bool,
     /// Longest one flush spends uploading packs before publishing what it has. Unset means
     /// 240, lowered to fit `shutdown_flush_timeout_secs` (see [`GhaConfig::flush_deadline`]).
     /// An explicit value must leave `FLUSH_DEADLINE_MARGIN_SECS` of that timeout for the
