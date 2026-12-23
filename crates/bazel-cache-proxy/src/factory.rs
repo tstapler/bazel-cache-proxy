@@ -84,6 +84,8 @@ async fn build_gha(
         upload,
         flush_deadline: std::time::Duration::from_secs(c.flush_deadline(shutdown_timeout_secs)),
         run_id: PackConfig::default_run_id(),
+        compression_level: c.compression_level,
+        compression_window_log: c.compression_window_log,
     };
     match GhaClient::from_env("bazel-cache-proxy/v1") {
         Ok(client) => {

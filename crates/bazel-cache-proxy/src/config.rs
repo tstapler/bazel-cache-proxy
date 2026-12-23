@@ -99,7 +99,14 @@ pub struct GhaConfig {
     /// Publish new blobs on flush. `BAZEL_CACHE_PROXY_UPLOAD=false` overrides to false.
     #[serde(default = "default_true")]
     pub upload: bool,
-    /// Longest one flush spends uploading packs before publishing what it has. Unset means
+    /// zstd level for newly written packs (1-22). Existing packs are read whatever their level.
+    #[serde(default = "default_gha_compression_level")]
+    pub compression_level: i32,
+    /// log2 of the zstd window for newly written packs: 0 keeps the level's default, otherwise
+    /// 10 to 27 with long-distance matching (a window within 27 stays readable by older releases).
+    #[serde(default = "default_gha_compression_window_log")]
+    pub compression_window_log: u32,
+    /// Longest one flush uploading packs before publishing what it has. Unset means
     /// 240, lowered to fit `shutdown_flush_timeout_secs` (see [`GhaConfig::flush_deadline`]).
     /// An explicit value must leave `FLUSH_DEADLINE_MARGIN_SECS` of that timeout for the
     /// visibility probes and the manifest publish; `0` (no limit) is rejected.
@@ -172,6 +179,12 @@ fn default_gha_local_max() -> ByteSize {
 }
 fn default_gha_pack_size() -> ByteSize {
     ByteSize::mib(200)
+}
+fn default_gha_compression_level() -> i32 {
+    bazel_cache_proxy_gha::pack::DEFAULT_COMPRESSION_LEVEL
+}
+fn default_gha_compression_window_log() -> u32 {
+    bazel_cache_proxy_gha::pack::DEFAULT_COMPRESSION_WINDOW_LOG
 }
 fn default_gha_max_packs() -> usize {
     24
@@ -316,6 +329,19 @@ type = "gha"
 "#;
         let config: Config = toml::from_str(toml).unwrap();
         assert!(matches!(config.backend, BackendConfig::Gha(_)));
+    }
+
+    #[test]
+    fn gha_compression_defaults_to_9_with_a_2_pow_27_window_and_is_configurable() {
+        let gha = |t: &str| match toml::from_str::<Config>(t).unwrap().backend {
+            BackendConfig::Gha(g) => (g.compression_level, g.compression_window_log),
+            _ => panic!("not gha"),
+        };
+        assert_eq!(gha("[backend]\ntype = \"gha\"\n"), (9, 27));
+        assert_eq!(
+            gha("[backend]\ntype = \"gha\"\ncompression_level = 3\ncompression_window_log = 0\n"),
+            (3, 0)
+        );
     }
 
     #[test]
