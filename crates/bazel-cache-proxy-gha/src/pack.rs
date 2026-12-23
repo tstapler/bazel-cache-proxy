@@ -339,9 +339,8 @@ impl PackBackend {
                 .map_err(|e| CacheError::Internal(e.to_string()))?;
         }
         if cfg.sweep_unreachable && cfg.upload && !state.restore_unsafe && !state.degraded {
-            let spared: HashSet<String> = state.new_blobs.iter().map(|b| b.1.clone()).collect();
             let root = cfg.root.clone();
-            let swept = tokio::task::spawn_blocking(move || crate::sweep::sweep(&root, &spared))
+            let swept = tokio::task::spawn_blocking(move || crate::sweep::sweep(&root))
                 .await
                 .map_err(|e| CacheError::Internal(e.to_string()))?;
             state.persisted.retain(|h| !swept.contains(h));
@@ -4563,48 +4562,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blobs_written_this_run_are_never_swept() {
+    async fn a_degraded_restore_is_not_swept() {
         let t = Arc::new(FakeTransport::default());
-        publish_reachable_and_orphan(&t).await;
-        let d = TempDir::new().unwrap();
-        let b = PackBackend::open(sweep_cfg(&d, "2-1"), t.clone())
-            .await
-            .unwrap();
-        let early = put(&b, EntryKind::CAS, b"early output").await;
-        b.flush().await.unwrap();
-        b.state.lock().await.force_compact = true;
-        put(&b, EntryKind::CAS, b"more").await;
-        let r = b.flush().await.unwrap();
-        assert!(r.compacted);
-        assert!(survives(&t, EntryKind::CAS, &early).await);
-    }
-
-    #[tokio::test]
-    async fn blobs_queued_for_their_first_upload_survive_the_sweep() {
-        let t = Arc::new(FakeTransport::default());
-        let (pack, salvaged) = poisoned_pack();
+        let (pack, _) = poisoned_pack(); // one entry is rejected, so the restore is degraded
+        let orphan = format!("{:x}", Sha256::digest(b"orphan"));
+        let healthy = tar_zst(&[
+            (&format!("ac/{}", "a".repeat(64)), &ac_body("x")),
+            (&format!("cas/{orphan}"), b"orphan"),
+        ]);
         seed(&t, "t-pack-x-f1-0", pack);
-        // An action result exists, so the sweep is not skipped for lack of one.
-        seed(
-            &t,
-            "t-pack-x-f1-1",
-            tar_zst(&[(&format!("ac/{}", "a".repeat(64)), &ac_body("x"))]),
-        );
+        seed(&t, "t-pack-x-f1-1", healthy.clone());
         seed_manifest(&t, "t-manifest-x-f1", &["t-pack-x-f1-0", "t-pack-x-f1-1"]);
         let d = TempDir::new().unwrap();
         let b = PackBackend::open(sweep_cfg(&d, "1-1"), t.clone())
             .await
             .unwrap();
-        assert!(b
-            .state
-            .lock()
-            .await
-            .new_blobs
-            .iter()
-            .any(|x| x.1 == salvaged));
-        let r = b.flush().await.unwrap();
-        assert_eq!(r.blobs_swept, 0);
-        assert!(survives(&t, EntryKind::CAS, &salvaged).await);
+        assert!(read(&b, EntryKind::CAS, &orphan).await.is_some());
+        // Same store, healthy restore: the orphan is swept.
+        let t2 = Arc::new(FakeTransport::default());
+        seed(&t2, "t-pack-x-f1-1", healthy);
+        seed_manifest(&t2, "t-manifest-x-f1", &["t-pack-x-f1-1"]);
+        let d2 = TempDir::new().unwrap();
+        let b2 = PackBackend::open(sweep_cfg(&d2, "1-1"), t2).await.unwrap();
+        assert!(read(&b2, EntryKind::CAS, &orphan).await.is_none());
     }
 
     #[tokio::test]

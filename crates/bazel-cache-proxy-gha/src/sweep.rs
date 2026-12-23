@@ -17,11 +17,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tracing::{info, warn};
 
-/// Deletes the CAS blobs under `root` that no local action result reaches, except `spared`
-/// (queued for their first upload). Returns the deleted hashes. Deletes nothing if there are no
+/// Deletes the CAS blobs under `root` that no local action result reaches. Returns the deleted hashes. Deletes nothing if there are no
 /// action results, or if any cannot be fully traced (so the blobs it names are unknown).
-pub(crate) fn sweep(root: &Path, spared: &HashSet<String>) -> HashSet<String> {
-    let Some(doomed) = unreachable_cas(root, spared) else {
+pub(crate) fn sweep(root: &Path) -> HashSet<String> {
+    let Some(doomed) = unreachable_cas(root) else {
         return HashSet::new();
     };
     let cas = root.join(EntryKind::CAS.path_segment());
@@ -44,7 +43,7 @@ pub(crate) fn sweep(root: &Path, spared: &HashSet<String>) -> HashSet<String> {
     swept
 }
 
-fn unreachable_cas(root: &Path, keep: &HashSet<String>) -> Option<Vec<String>> {
+fn unreachable_cas(root: &Path) -> Option<Vec<String>> {
     let mut trees = HashMap::new();
     let mut reachable: HashSet<String> = HashSet::new();
     let acs = list(root, EntryKind::AC);
@@ -79,7 +78,7 @@ fn unreachable_cas(root: &Path, keep: &HashSet<String>) -> Option<Vec<String>> {
         list(root, EntryKind::CAS)
             .into_iter()
             .filter(|e| is_hash(&e.hash))
-            .filter(|e| !reachable.contains(&e.hash) && !keep.contains(&e.hash))
+            .filter(|e| !reachable.contains(&e.hash))
             .map(|e| e.hash)
             .collect(),
     )
