@@ -51,6 +51,9 @@ struct Faults {
     download_fail: i64,
     /// Twirp calls and blob transfers are delayed by this many milliseconds.
     latency_ms: u64,
+    /// Lookups of an entry that is stored answer a miss, like a service that has not caught up
+    /// with a just-finalized save (consumed one per lookup, so N covers N probes in total).
+    lookup_lag: i64,
     /// `CreateCacheEntry` declines once this many bytes are stored (0 = unlimited).
     quota_bytes: u64,
 }
@@ -99,6 +102,7 @@ struct Counters {
     finalize_failed: u64,
     lookup: u64,
     lookup_miss: u64,
+    lookup_lagged: u64,
     download: u64,
     download_failed: u64,
     bytes_uploaded: u64,
@@ -275,6 +279,15 @@ async fn twirp(
         }
         "GetCacheEntryDownloadURL" => {
             g.counters.lookup += 1;
+            let stored = g
+                .entries
+                .values()
+                .any(|e| e.version == version && e.key == key);
+            let f = &mut g.faults;
+            if stored && f.hits(key) && take(&mut f.lookup_lag) {
+                g.counters.lookup_lagged += 1;
+                return Json(json!({"ok": false})).into_response();
+            }
             let mut keys = vec![key.to_string()];
             if let Some(a) = req.get("restoreKeys").or(req.get("restore_keys")) {
                 keys.extend(
