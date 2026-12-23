@@ -54,6 +54,8 @@ struct Faults {
     /// Lookups of an entry that is stored answer a miss, like a service that has not caught up
     /// with a just-finalized save (consumed one per lookup, so N covers N probes in total).
     lookup_lag: i64,
+    /// Lookups of an entry answer a miss until it was finalized this many milliseconds ago.
+    visible_after_ms: u64,
     /// `CreateCacheEntry` declines once this many bytes are stored (0 = unlimited).
     quota_bytes: u64,
 }
@@ -85,6 +87,7 @@ struct Entry {
     created: i64,
     accessed: i64,
     path: PathBuf,
+    finalized: std::time::Instant,
 }
 
 struct Upload {
@@ -267,6 +270,7 @@ async fn twirp(
                             created: now(),
                             accessed: now(),
                             path: final_path,
+                            finalized: std::time::Instant::now(),
                         },
                     );
                     json!({"ok": true, "entry_id": id.to_string()})
@@ -283,8 +287,15 @@ async fn twirp(
                 .entries
                 .values()
                 .any(|e| e.version == version && e.key == key);
+            let young = g.faults.visible_after_ms > 0
+                && g.faults.hits(key)
+                && g.entries.values().any(|e| {
+                    e.version == version
+                        && e.key == key
+                        && e.finalized.elapsed().as_millis() < u128::from(g.faults.visible_after_ms)
+                });
             let f = &mut g.faults;
-            if stored && f.hits(key) && take(&mut f.lookup_lag) {
+            if stored && f.hits(key) && (young || take(&mut f.lookup_lag)) {
                 g.counters.lookup_lagged += 1;
                 return Json(json!({"ok": false})).into_response();
             }

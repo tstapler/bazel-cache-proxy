@@ -44,6 +44,7 @@ circuit breaker `failure` with threshold 10 over 60 s, `--remote_download_toplev
 | `09-oversized-blob` | A blob larger than `max_local_bytes` is rejected with 413 and evicts nothing: the ten small blobs written before it are still served, and a blob that fits is still accepted ([#23](https://github.com/tstapler/bazel-cache-proxy/issues/23)). |
 | `10-visibility-lag` | The service answers a miss for a just-finalized pack for six lookups (`lookup_lag` fault), past the old five-probe window: the flush waits it out (up to about 7.85 s per pack, within the shared 15 s budget), is not partial, and every blob is served after a restore. No Bazel. |
 | `11-incomplete-rewrite` | Four runs leave four half-full packs; a fifth must rewrite the cache (4 + 3 packs > `max_packs`) and loses one pack of the rewrite. The old chain stays whole: every blob and action result of runs 1-4 is still served after a restore (the flush used to drop the oldest packs to fit the incomplete rewrite, losing 2 of 4 blobs). No Bazel. |
+| `12-staggered-visibility` | The service serves each pack only 4 s after it was finalized (`visible_after_ms` fault) and eight packs are saved in well under that: the flush verifies after all saves, so it is not partial and every blob is served after a restore. No Bazel. |
 
 ## CI
 
