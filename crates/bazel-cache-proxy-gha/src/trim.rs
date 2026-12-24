@@ -103,7 +103,19 @@ fn keep_newest(
             keep.acs.insert(c.ac.hash.clone());
         }
     }
-    // Blobs no action result names are the cheapest to lose, but use leftover room, newest first.
+    keep_loose(&mut keep, cas, &named, pinned, budget, used);
+    keep
+}
+
+/// Blobs no action result names are the cheapest to lose, but use leftover room, newest first.
+fn keep_loose(
+    keep: &mut Keep,
+    cas: &HashMap<String, Entry>,
+    named: &HashSet<&str>,
+    pinned: &HashSet<String>,
+    budget: u64,
+    mut used: u64,
+) {
     let mut loose: Vec<&Entry> = cas
         .values()
         .filter(|e| !named.contains(e.hash.as_str()) && !pinned.contains(&e.hash))
@@ -115,7 +127,6 @@ fn keep_newest(
             keep.cas.insert(e.hash.clone());
         }
     }
-    keep
 }
 
 /// Replays the store through the value policy oldest first, evicting whenever it overflows
@@ -127,10 +138,6 @@ fn keep_valuable(
     pinned: &HashSet<String>,
     budget: u64,
 ) -> Keep {
-    enum Event<'a> {
-        Action(&'a Candidate<'a>),
-        Blob(&'a Entry),
-    }
     let mut ix = ValueIndex::new();
     for h in pinned {
         if let Some(e) = cas.get(h) {
@@ -141,36 +148,25 @@ fn keep_valuable(
         .iter()
         .flat_map(|c| c.info.refs.iter().map(|r| r.0.as_str()))
         .collect();
-    let mut events: Vec<(SystemTime, &str, Event)> = cands
-        .iter()
-        .map(|c| (c.ac.mtime, c.ac.hash.as_str(), Event::Action(c)))
-        .chain(
-            cas.values()
-                .filter(|e| !named.contains(e.hash.as_str()) && !pinned.contains(&e.hash))
-                .map(|e| (e.mtime, e.hash.as_str(), Event::Blob(e))),
-        )
-        .collect();
-    events.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-    for (_, _, ev) in events {
-        match ev {
-            Event::Blob(e) => ix.insert_blob(&e.hash, e.size, false),
-            Event::Action(c) => {
-                for (h, _) in &c.info.refs {
-                    ix.insert_blob(h, cas[h].size, pinned.contains(h));
-                }
-                ix.insert_action(&c.ac.hash, c.ac.size, &c.info);
-            }
+    let mut oldest_first: Vec<&Candidate> = cands.iter().collect();
+    oldest_first.sort_by(|a, b| (a.ac.mtime, &a.ac.hash).cmp(&(b.ac.mtime, &b.ac.hash)));
+    for c in oldest_first {
+        for (h, _) in &c.info.refs {
+            ix.insert_blob(h, cas[h].size, pinned.contains(h));
         }
+        ix.insert_action(&c.ac.hash, c.ac.size, &c.info);
         while ix.bytes() > budget && ix.evict_one().is_some() {}
     }
-    Keep {
+    let mut keep = Keep {
         acs: cands
             .iter()
             .filter(|c| ix.has_action(&c.ac.hash))
             .map(|c| c.ac.hash.clone())
             .collect(),
         cas: cas.keys().filter(|h| ix.has_blob(h)).cloned().collect(),
-    }
+    };
+    keep_loose(&mut keep, cas, &named, pinned, budget, ix.bytes());
+    keep
 }
 
 /// If the store under `root` holds more than `max_bytes` (0 = unbounded), keeps complete actions
@@ -483,6 +479,27 @@ mod tests {
         let (old, _, new, _) = expensive_old_and_cheap_new(r);
         trim_to_budget(r, 1300, &HashSet::new(), EvictionPolicy::Lru);
         assert!(has(r, EntryKind::AC, &new) && !has(r, EntryKind::AC, &old));
+    }
+
+    /// Blobs no action names must not compete with live actions, however new they are.
+    #[test]
+    fn value_gives_blobs_no_action_names_only_leftover_room() {
+        let d = tempfile::TempDir::new().unwrap();
+        let r = d.path();
+        let live: Vec<(String, String)> = (0..4)
+            .map(|i| {
+                let b = blob(r, &format!("live{i}"), 1000, 100);
+                let a = action(r, &format!("a{i}"), &[(&b, 1000)], 100);
+                (a, b)
+            })
+            .collect();
+        for i in 0..8 {
+            blob(r, &format!("dead{i}"), 1000, 1);
+        }
+        trim_to_budget(r, 6000, &HashSet::new(), EvictionPolicy::Value);
+        for (a, b) in &live {
+            assert!(has(r, EntryKind::AC, a) && has(r, EntryKind::CAS, b));
+        }
     }
 
     #[test]
