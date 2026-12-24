@@ -86,9 +86,11 @@ jobs:
           files: ${{ env.ARCHIVE }}
 
   publish-crates:
-    needs: release-please
+    # Publishing is irreversible, so wait until every binary has built.
+    needs: [release-please, build-release]
     if: ${{ needs.release-please.outputs.release_created }}
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -98,13 +100,4 @@ jobs:
       - name: Publish crates in dependency order
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          cargo publish -p bazel-cache-proxy-core --no-verify
-          sleep 30
-          cargo publish -p bazel-cache-proxy-disk --no-verify
-          cargo publish -p bazel-cache-proxy-s3 --no-verify
-          cargo publish -p bazel-cache-proxy-gcs --no-verify
-          cargo publish -p bazel-cache-proxy-gha --no-verify
-          cargo publish -p bazel-cache-proxy-sqlite --no-verify
-          sleep 30
-          cargo publish -p bazel-cache-proxy --no-verify
+        run: scripts/publish-crates.sh
