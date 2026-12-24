@@ -15,6 +15,7 @@
 //! runs each start from the manifest they restored, so a flush first merges in any packs a
 //! newer manifest lists that this run does not know about.
 
+use futures::stream::{FuturesOrdered, StreamExt};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,6 +38,8 @@ use tracing::{info, warn};
 
 use crate::transport::{CacheTransport, RestoredEntry, SaveOutcome};
 
+/// Packs compressed and uploaded at once (no more than the cores). Compression dominates a flush.
+const UPLOAD_CONCURRENCY: usize = 4;
 const MANIFEST_SCHEMA: u32 = 1;
 /// Ends the key of a manifest that lists only packs uploaded by the flush that wrote it.
 /// Pruners may delete a chain's earlier entries on the strength of it, so never add it on a guess.
@@ -229,6 +232,14 @@ struct State {
     /// The restore hit a transient error, so the chain may be longer than what was loaded.
     /// Publishing a manifest now would hide the packs we failed to see.
     restore_unsafe: bool,
+    /// Counts blobs added by clients.
+    writes: u64,
+    /// `writes` as of the last flush that left nothing a retry could publish. While it still
+    /// matches, the flush at shutdown has nothing to do.
+    settled_at: Option<u64>,
+    /// What the running flush took from `new_blobs`; still here at the next one if it was
+    /// cancelled.
+    in_flight: HashSet<(EntryKind, String)>,
     /// Distinguishes successive flushes of this process in key names.
     flush_seq: u64,
     /// CAS hashes inside packs of the current chain; they stay servable if evicted locally.
@@ -313,10 +324,10 @@ impl PackBackend {
             .map_err(|e| CacheError::Io(e.to_string()))?;
         // Leftovers of a crashed run.
         let _ = tokio::fs::remove_dir_all(cfg.root.join(TMP_DIR)).await;
-        if cfg.max_local_bytes / cfg.max_pack_bytes.max(1) > cfg.max_packs as u64 {
+        if cfg.max_local_bytes / cfg.max_pack_bytes.max(1) >= cfg.max_packs as u64 {
             warn!(
-                "max_local_bytes / max_pack_bytes exceeds max_packs: a full cache will be \
-                 republished on every run; raise max_packs or max_pack_bytes"
+                "max_packs leaves no room above max_local_bytes / max_pack_bytes: a full cache \
+                 will be republished on every run and may not fit; raise max_packs"
             );
         }
         if let Some(w) = cfg.blob_limit_warning() {
@@ -1343,11 +1354,9 @@ impl StorageBackend for PackBackend {
             kind == EntryKind::CAS && self.local.contains(kind, hash, -1).await?.is_some();
         self.local.put(kind, hash, logical_size, data).await?;
         if !existed {
-            self.state
-                .lock()
-                .await
-                .new_blobs
-                .insert((kind, hash.to_string()));
+            let mut st = self.state.lock().await;
+            st.new_blobs.insert((kind, hash.to_string()));
+            st.writes += 1;
         }
         Ok(())
     }
@@ -1378,16 +1387,24 @@ impl StorageBackend for PackBackend {
         let _flushing = self.flush_lock.lock().await;
 
         // Take the pending set so concurrent `put`s are never blocked by network I/O below.
-        let (taken, input) = {
+        let (taken, input, writes) = {
             let mut st = self.state.lock().await;
             if st.restore_unsafe {
                 warn!("not publishing: an earlier restore error means a new manifest could hide existing packs");
                 return skipped("restore failed earlier; publishing would hide existing packs");
             }
+            let lost = std::mem::take(&mut st.in_flight);
+            st.new_blobs.extend(lost);
             let q = st.quarantine_set(); // also returns expired entries to the pending set
             if st.new_blobs.iter().all(|b| q.contains(b)) && !st.degraded && !st.force_compact {
                 return skipped("no new blobs");
             }
+            // Retrying what did not fit would rewrite the whole cache while the process exits, and
+            // a killed rewrite leaves packs no manifest lists.
+            if cutoff.is_some() && st.settled_at == Some(st.writes) {
+                return skipped("nothing written since the last flush");
+            }
+            st.settled_at = None;
             st.flush_seq += 1;
             let input = PublishInput {
                 packs: st.packs.clone(),
@@ -1401,11 +1418,14 @@ impl StorageBackend for PackBackend {
             };
             let mut taken = std::mem::take(&mut st.new_blobs);
             taken.retain(|b| !q.contains(b));
-            (taken, input)
+            st.in_flight = taken.clone();
+            (taken, input, st.writes)
         };
         match self.publish(&taken, input).await {
             Ok(p) => {
                 let mut st = self.state.lock().await;
+                st.in_flight.clear();
+                st.settled_at = (!p.retry).then_some(writes);
                 st.packs = p.keep;
                 st.dropped.extend(p.dropped);
                 st.persisted = p.persisted;
@@ -1434,6 +1454,7 @@ impl StorageBackend for PackBackend {
                 let mut st = self.state.lock().await;
                 let q = st.quarantine_set();
                 let keep: Vec<_> = taken.into_iter().filter(|b| !q.contains(b)).collect();
+                st.in_flight.clear();
                 st.new_blobs.extend(keep);
                 Err(e)
             }
@@ -1465,6 +1486,9 @@ struct Published {
     /// Blobs of packs that failed to upload; they go back to the pending set.
     requeue: Blobs,
     persisted: HashSet<String>,
+    /// Something failed or was cut off, so another flush could publish more. Blobs left only
+    /// for lack of room in `max_packs` do not count.
+    retry: bool,
 }
 
 /// Whether the service serves an entry.
@@ -1769,36 +1793,64 @@ impl PackBackend {
         let mut streak = streak0;
         let mut halt: Option<String> = None;
         let mut saved: Vec<(Blobs, PackRef, u64)> = Vec::new();
-        for (i, chunk) in chunks.into_iter().enumerate() {
-            if limited
-                && halt.is_none()
-                && deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
-            {
-                halt =
-                    Some("flush deadline reached; remaining packs left for the next flush".into());
-            }
-            if limited && halt.is_none() && streak >= MAX_CONSECUTIVE_PACK_FAILURES {
-                halt = Some(format!(
-                    "{streak} packs failed in a row; remaining packs left for the next flush"
-                ));
-            }
-            if let Some(why) = &halt {
-                if !report.warnings.contains(why) {
-                    report.warnings.push(why.clone());
+        // Under a hard cutoff, one at a time: packs in flight together share the uplink and can
+        // all miss it, leaving no time for the manifest.
+        let concurrency = if budget.cutoff.is_some() {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(UPLOAD_CONCURRENCY)
+        };
+        let mut queue = chunks.into_iter().enumerate();
+        // Ordered, so packs are listed in chunk (newest-first) order whatever finishes first.
+        let mut running = FuturesOrdered::new();
+        loop {
+            while running.len() < concurrency {
+                let Some((i, chunk)) = queue.next() else {
+                    break;
+                };
+                if limited
+                    && halt.is_none()
+                    && deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
+                {
+                    halt = Some(
+                        "flush deadline reached; remaining packs left for the next flush".into(),
+                    );
                 }
-                out.failed.extend(chunk);
-                continue;
+                if limited && halt.is_none() && streak >= MAX_CONSECUTIVE_PACK_FAILURES {
+                    halt = Some(format!(
+                        "{streak} packs failed in a row; remaining packs left for the next flush"
+                    ));
+                }
+                if let Some(why) = &halt {
+                    if !report.warnings.contains(why) {
+                        report.warnings.push(why.clone());
+                    }
+                    out.failed.extend(chunk);
+                    continue;
+                }
+                let key = format!(
+                    "{}-pack-{}-f{seq}{tag}-{}",
+                    self.cfg.prefix,
+                    self.cfg.run_id,
+                    first + i
+                );
+                running.push_back(async move {
+                    let result = self.upload_chunk(&key, &chunk).await;
+                    (key, chunk, result)
+                });
             }
-            let key = format!(
-                "{}-pack-{}-f{seq}{tag}-{}",
-                self.cfg.prefix,
-                self.cfg.run_id,
-                first + i
-            );
-            match self.upload_chunk(&key, &chunk).await {
+            let Some((key, chunk, result)) = running.next().await else {
+                break;
+            };
+            match result {
                 Ok(None) => {} // every blob was evicted locally since it was written
                 Ok(Some((pack, blobs))) => {
-                    streak = 0;
+                    // A pack that was in flight when the streak tripped does not undo it.
+                    if halt.is_none() {
+                        streak = 0;
+                    }
                     saved.push((chunk, pack, blobs));
                 }
                 Err(e) => {
@@ -2111,6 +2163,7 @@ impl PackBackend {
             margin,
         };
         let mut requeue: Blobs = Vec::new();
+        let mut retry = false;
         let mut partial_rewrite = false;
         let mut unchanged = false;
 
@@ -2179,6 +2232,7 @@ impl PackBackend {
             let up = self
                 .upload_plan(plan, max_packs, &none, seq, "", &budget, lim, &mut report)
                 .await;
+            retry |= !up.failed.is_empty();
             requeue.extend(up.left.iter().cloned());
             deferred.extend(up.held.iter().cloned());
             if up.uploaded.is_empty() && up.failed.is_empty() {
@@ -2246,6 +2300,7 @@ impl PackBackend {
                     report.warnings.join("; ")
                 )));
             }
+            retry |= !up.failed.is_empty();
             requeue = up.failed;
             requeue.extend(up.left);
             deferred.extend(up.held);
@@ -2262,6 +2317,7 @@ impl PackBackend {
                 requeue,
                 report,
                 keep: base,
+                retry: retry || partial_rewrite,
                 dropped,
                 deferred,
                 rewrite_next: partial_rewrite,
@@ -2401,10 +2457,12 @@ impl PackBackend {
             .collect();
         report.blobs_pending = requeue.len() as u64;
         report.partial = report.packs_failed > 0 || !report.warnings.is_empty();
+        let report_incomplete = report.incomplete.is_some();
         Ok(Published {
             requeue,
             report,
             keep: written,
+            retry: retry || rewrite_next || report_incomplete,
             dropped,
             deferred,
             rewrite_next,
@@ -5664,10 +5722,15 @@ mod tests {
             .iter()
             .filter(|k| k.contains("-pack-"))
             .count();
-        assert_eq!(tried, 1 + MAX_CONSECUTIVE_PACK_FAILURES as usize, "{r:?}");
+        // Packs already in flight when the streak trips still finish.
+        let max = MAX_CONSECUTIVE_PACK_FAILURES as usize + UPLOAD_CONCURRENCY - 1;
+        assert!(
+            (1 + MAX_CONSECUTIVE_PACK_FAILURES as usize..=1 + max).contains(&tried),
+            "{tried} {r:?}"
+        );
         assert_eq!(
             (r.packs_uploaded, r.packs_failed, r.blobs_pending),
-            (1, MAX_CONSECUTIVE_PACK_FAILURES as u64, 7)
+            (1, tried as u64 - 1, 7)
         );
         assert!(r.warnings.iter().any(|w| w.contains("in a row")), "{r:?}");
     }
@@ -6177,6 +6240,137 @@ mod tests {
         let (b2, _d2) = restored(&t, "2-1").await;
         assert!(read(&b2, EntryKind::CAS, &hs[11]).await.is_some());
         assert!(read(&b2, EntryKind::AC, &ac).await.is_some(), "{r:?}");
+    }
+
+    /// The flush action publishes with `flush` and then signals the process, whose shutdown
+    /// flush must not start another upload that would be killed before its manifest.
+    #[tokio::test]
+    async fn the_shutdown_flush_uploads_nothing_after_an_explicit_flush() {
+        let t = Arc::new(FakeTransport::default());
+        let d = TempDir::new().unwrap();
+        let mut c = cfg(&d, "1-1");
+        c.max_packs = 3;
+        let b = PackBackend::open(c, t.clone()).await.unwrap();
+        put_packs(&b, 6, &d, 40).await;
+        let first = b.flush().await.unwrap();
+        assert!(first.blobs_pending > 0, "{first:?}");
+        let attempts = t.attempts.lock().unwrap().len();
+
+        let cutoff = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let last = b.flush_by(Some(cutoff)).await.unwrap();
+        assert_eq!(
+            last.skipped_reason.as_deref(),
+            Some("nothing written since the last flush"),
+            "{last:?}"
+        );
+        assert_eq!(t.attempts.lock().unwrap().len(), attempts);
+
+        put(&b, EntryKind::CAS, b"written after the explicit flush").await;
+        let last = b.flush_by(Some(cutoff)).await.unwrap();
+        assert!(last.packs_uploaded > 0, "{last:?}");
+    }
+
+    #[tokio::test]
+    async fn the_shutdown_flush_retries_packs_that_failed() {
+        let t = Arc::new(FakeTransport::default());
+        *t.fail_saves.lock().unwrap() = Some(|k| k.ends_with("-f1-0"));
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        put_packs(&b, 3, &d, 41).await;
+        assert_eq!(b.flush().await.unwrap().packs_failed, 1);
+        let cutoff = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let last = b.flush_by(Some(cutoff)).await.unwrap();
+        assert_eq!(last.blobs_uploaded, 1, "{last:?}");
+    }
+
+    #[tokio::test]
+    async fn the_shutdown_flush_uploads_what_the_deadline_cut_off() {
+        let t = Arc::new(FakeTransport {
+            save_delay: Some(std::time::Duration::from_millis(100)),
+            ..Default::default()
+        });
+        let d = TempDir::new().unwrap();
+        let mut c = cfg(&d, "1-1");
+        c.max_packs = 32;
+        c.flush_deadline = std::time::Duration::from_millis(50);
+        let b = PackBackend::open(c, t.clone()).await.unwrap();
+        put_packs(&b, 12, &d, 43).await;
+        let first = b.flush().await.unwrap();
+        assert!(
+            first.blobs_pending > 0 && first.packs_failed == 0,
+            "{first:?}"
+        );
+        let cutoff = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let last = b.flush_by(Some(cutoff)).await.unwrap();
+        assert!(last.blobs_uploaded > 0, "{last:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_flush_keeps_its_blobs_pending() {
+        let t = Arc::new(FakeTransport {
+            save_delay: Some(std::time::Duration::from_millis(100)),
+            ..Default::default()
+        });
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        put_packs(&b, 3, &d, 44).await;
+        let cancelled = tokio::time::timeout(std::time::Duration::from_millis(20), b.flush()).await;
+        assert!(cancelled.is_err());
+        let cutoff = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let last = b.flush_by(Some(cutoff)).await.unwrap();
+        assert_eq!(last.blobs_uploaded, 3, "{last:?}");
+    }
+
+    #[tokio::test]
+    async fn packs_upload_one_at_a_time_under_a_cutoff() {
+        let t = Arc::new(FakeTransport {
+            save_delay: Some(std::time::Duration::from_millis(100)),
+            ..Default::default()
+        });
+        let d = TempDir::new().unwrap();
+        let b = PackBackend::open(cfg(&d, "1-1"), t.clone()).await.unwrap();
+        put_packs(&b, 4, &d, 45).await;
+        let start = tokio::time::Instant::now();
+        let cutoff = start + std::time::Duration::from_secs(60);
+        assert_eq!(b.flush_by(Some(cutoff)).await.unwrap().blobs_uploaded, 4);
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(400),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn packs_upload_concurrently_and_are_listed_in_chunk_order() {
+        let t = Arc::new(FakeTransport {
+            save_delay: Some(std::time::Duration::from_millis(200)),
+            ..Default::default()
+        });
+        let d = TempDir::new().unwrap();
+        let mut c = cfg(&d, "1-1");
+        c.max_packs = 16;
+        let b = PackBackend::open(c, t.clone()).await.unwrap();
+        put_packs(&b, 8, &d, 42).await;
+        let start = tokio::time::Instant::now();
+        assert_eq!(b.flush().await.unwrap().blobs_uploaded, 8);
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if cores >= UPLOAD_CONCURRENCY {
+            // One at a time would take 8 x 200 ms for the packs alone.
+            assert!(
+                start.elapsed() < std::time::Duration::from_millis(1400),
+                "{:?}",
+                start.elapsed()
+            );
+        }
+        let listed: Vec<usize> = b
+            .state
+            .lock()
+            .await
+            .packs
+            .iter()
+            .map(|p| p.key.rsplit('-').next().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(listed, (0..8).collect::<Vec<_>>());
     }
 
     #[tokio::test]
