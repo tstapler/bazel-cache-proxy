@@ -36,6 +36,10 @@ Cache entries written per flush: `<prefix>-pack-<run>-<attempt>-<nonce>-f<flush>
 more) and `<prefix>-manifest-<run>-<attempt>-<nonce>-f<flush>`. The nonce is random per process,
 so concurrent jobs never collide on a key.
 
+A manifest key that contains `-full` lists only packs uploaded by that flush, so that manifest does
+not reference entries created before those packs. This says nothing about other manifests, including
+one a concurrent run has yet to publish.
+
 Validation: `prefix` must match `[A-Za-z0-9._-]{1,128}`; `max_packs >= 1`; `max_pack_bytes >= 1 MiB`; `max_blob_bytes <= 2 GiB`.
 An action result whose outputs are not in the local cache yet is held back and retried on a later flush; a corrupt one is dropped. Concurrent runs are merged: packs a peer published during a flush are listed in the manifest, and the manifest is republished (a few times at most) if a peer's hides ours.
 A blob larger than `max_pack_bytes` is served locally but never persisted (a warning is logged).

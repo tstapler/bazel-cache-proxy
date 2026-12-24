@@ -1,7 +1,8 @@
 //! Pack/manifest persistence of a local disk cache in the GitHub Actions cache.
 //!
 //! * pack     `{prefix}-pack-{run}-{n}`  — tar+zstd of `ac/<hash>` and `cas/<hash>` files
-//! * manifest `{prefix}-manifest-{run}`  — JSON list of the packs that make up the cache
+//! * manifest `{prefix}-manifest-{run}`  — JSON list of the packs that make up the cache;
+//!   ends in `-full` when it lists only packs of the flush that wrote it
 //!
 //! GitHub entries are immutable, so each run publishes only its *new* blobs as extra packs
 //! and a new manifest that lists old + new packs. When the pack list grows past
@@ -37,6 +38,9 @@ use tracing::{info, warn};
 use crate::transport::{CacheTransport, RestoredEntry, SaveOutcome};
 
 const MANIFEST_SCHEMA: u32 = 1;
+/// Ends the key of a manifest that lists only packs uploaded by the flush that wrote it.
+/// Pruners may delete a chain's earlier entries on the strength of it, so never add it on a guess.
+const FULL_MANIFEST_SUFFIX: &str = "-full";
 const RESTORE_CONCURRENCY: usize = 4;
 /// Restore starts another download only while the packs in flight total at most this many
 /// (compressed, as `PackRef::bytes`) bytes, bounding scratch disk; one pack is always allowed.
@@ -2355,7 +2359,15 @@ impl PackBackend {
                 packs: listed.clone(),
             })
             .map_err(|e| CacheError::Internal(e.to_string()))?;
-            let key = Self::manifest_key(&self.cfg, seq, attempt);
+            let mut key = Self::manifest_key(&self.cfg, seq, attempt);
+            // Tells a pruner that every earlier pack is unreferenced by this manifest.
+            if !uploaded.is_empty()
+                && listed
+                    .iter()
+                    .all(|p| uploaded.iter().any(|u| u.key == p.key))
+            {
+                key.push_str(FULL_MANIFEST_SUFFIX);
+            }
             let key = self.save_unique(&key, Payload::Bytes(&body)).await?;
             report.manifest_key = Some(key.clone());
 
@@ -3220,6 +3232,29 @@ mod tests {
         let d = TempDir::new().unwrap();
         let b = PackBackend::open(cfg(&d, "z-1"), t.clone()).await.unwrap();
         read(&b, kind, hash).await.is_some()
+    }
+
+    #[tokio::test]
+    async fn only_a_manifest_listing_nothing_older_is_marked_full() {
+        let t = Arc::new(FakeTransport::default());
+        let flush = |run: &'static str, data: &'static [u8], max_packs: usize| {
+            let t = t.clone();
+            async move {
+                let d = TempDir::new().unwrap();
+                let mut c = cfg(&d, run);
+                c.max_packs = max_packs;
+                let b = PackBackend::open(c, t).await.unwrap();
+                put(&b, EntryKind::CAS, data).await;
+                b.flush().await.unwrap().manifest_key.unwrap()
+            }
+        };
+        let first = flush("1-1", b"first", 8).await;
+        assert!(first.ends_with(FULL_MANIFEST_SUFFIX), "{first}");
+        let appended = flush("2-1", b"second", 8).await;
+        assert!(!appended.ends_with(FULL_MANIFEST_SUFFIX), "{appended}");
+        // Over max_packs: the chain is rewritten into this flush's packs only.
+        let rewritten = flush("3-1", b"third", 2).await;
+        assert!(rewritten.ends_with(FULL_MANIFEST_SUFFIX), "{rewritten}");
     }
 
     fn newest_manifest_of(t: &FakeTransport) -> Manifest {
