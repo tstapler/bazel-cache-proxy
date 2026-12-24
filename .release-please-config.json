@@ -20,7 +20,7 @@
           "type": "toml",
           "path": "crates/*/Cargo.toml",
           "glob": true,
-          "jsonpath": "$.dependencies[?(@property.startsWith('bazel-cache-proxy'))].version"
+          "jsonpath": "$[?(@property.endsWith('dependencies'))][?(@property.startsWith('bazel-cache-proxy'))].version"
         },
         {
           "type": "toml",
