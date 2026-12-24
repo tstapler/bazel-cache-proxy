@@ -50,7 +50,7 @@ A flush publishes as much as it can instead of failing outright. Blobs go out ne
 travel in their own small pack, uploaded last and exempt from the deadline and failure-streak
 cut-offs; one `max_packs` slot is reserved for it, and it holds only results whose blobs are in
 the chain (just uploaded or published earlier), so a cut-off flush never publishes a result
-without its outputs. Results that fit ride in the last blob pack instead of getting a pack of their own (fewer, smaller rewrites). Held-back results (aged out after a few flushes) and blobs left out for lack of room are offered again by the next flush. A pack that fails to build or upload is skipped; after three failures in a row, or
+without its outputs. Results that fit ride in the last blob pack instead of getting a pack of their own (fewer, smaller rewrites). Held-back results (aged out after a few flushes) and blobs left out for lack of room are offered again by the next flush. A pack that fails to build or upload is skipped; after three failures in a row (packs already in flight still finish), or
 once `flush_deadline_secs` is spent, the remaining packs are left for the next flush. When the
 cache to rewrite needs more than `max_packs` packs, the oldest packs are left out.
 
@@ -74,3 +74,7 @@ local LRU evicted later. Only local files are consulted. Counted in `dangling_ac
 ## Shutdown flush
 
 The shutdown flush is given an absolute cut-off a little before `shutdown_flush_timeout_secs`, and the time it waits for another flush's lock counts against it. CAS uploads stop a reserve (up to 30 s) before the cut-off so the action-result pack and the manifest still go out; the manifest republish and the rewrite-after-a-peer rounds are skipped once the cut-off is near. The hard timeout remains the backstop.
+
+After a `POST /admin/flush` in which nothing failed or was cut off, the shutdown flush does nothing unless something was written since: what did not fit in `max_packs` would not fit a second time, and trying would rewrite the whole cache while the process is exiting.
+
+Packs are compressed and uploaded up to four at a time (no more than the cores), and one at a time under the shutdown cut-off.
