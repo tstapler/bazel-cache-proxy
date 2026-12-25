@@ -22,6 +22,23 @@ Design rationale: [docs/explanation/design.md](docs/explanation/design.md).
 
 Other backends: local disk, S3, GCS, SQLite, and a layered L1/L2 combination.
 
+## Install
+
+No release has been published yet. Until then, build from source:
+
+```sh
+cargo install --git https://github.com/tstapler/bazel-cache-proxy --locked bazel-cache-proxy
+```
+
+From the first release on, prebuilt Linux (static musl) and macOS binaries are on the
+[releases page](https://github.com/tstapler/bazel-cache-proxy/releases), with a shell installer:
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/tstapler/bazel-cache-proxy/releases/latest/download/bazel-cache-proxy-installer.sh | sh
+```
+
+or `brew install tstapler/tap/bazel-cache-proxy`. How releases are cut: [RELEASE.md](RELEASE.md).
+
 ## Quickstart (GitHub Actions)
 
 `run:` steps do not receive the cache credentials, so export them with a small action first.
