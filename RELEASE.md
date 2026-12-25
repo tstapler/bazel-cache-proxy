@@ -21,8 +21,9 @@ created but the `publish-homebrew-formula` job fails.
 ## Cutting a release
 
 Needs `git-cliff`. The version is whatever `scripts/next-version.sh` prints, from the Conventional
-Commits since the last tag (`[bump]` in `cliff.toml`: `feat` bumps minor, `fix`/`perf`/`refactor`
-bump patch, a breaking change bumps minor until 1.0). It exits 2 when nothing is releasable. The
+Commits since the last tag. It exits 2 when nothing is releasable. Before 1.0, `feat` and breaking
+changes bump minor; `fix`, `perf`, `refactor`, `ci`, `build`, `revert` and dependency commits bump
+patch (`cliff.toml`). The
 first release is `v0.1.0`.
 
 Run the whole block. It is a subshell that stops at the first failure without closing your shell.
@@ -33,10 +34,10 @@ Run the whole block. It is a subshell that stops at the first failure without cl
   [ "$(git branch --show-current)" = main ] || { echo "not on main" >&2; exit 1; }
   [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "uncommitted changes" >&2; exit 1; }
   git pull --ff-only origin main
+  [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || { echo "main has unpushed commits" >&2; exit 1; }
   VERSION=$(scripts/next-version.sh)
-  # the workspace version and the internal crate requirements, which must match it
   perl -pi -e 's/^version = ".*"/version = "'"$VERSION"'"/; s/^(bazel-cache-proxy-\w+ = \{.*version = )".*?"/$1"'"$VERSION"'"/' Cargo.toml
-  cargo update --workspace                      # refresh Cargo.lock
+  cargo update --workspace
   git cliff --tag "v$VERSION" -o CHANGELOG.md
   git add Cargo.toml Cargo.lock CHANGELOG.md
   git commit -m "chore: release v$VERSION"
@@ -45,11 +46,20 @@ Run the whole block. It is a subshell that stops at the first failure without cl
 )
 ```
 
-The tag must match the `Cargo.toml` version. The push starts `release.yml`, which builds the
+The `perl` line sets the workspace version and the internal crate requirements, which must match it,
+and `cargo update` refreshes `Cargo.lock`. The tag must match the `Cargo.toml` version. The push starts `release.yml`, which builds the
 targets in `dist-workspace.toml`, creates the GitHub Release with that version's changelog section,
 and publishes the Homebrew formula.
 
-If the push is rejected because `main` moved, nothing was published. Drop the local tag and release
+If the block stops before the commit, undo its edits, fix the cause and run it again:
+
+```bash
+git restore --staged --worktree Cargo.toml Cargo.lock
+git restore --staged --worktree CHANGELOG.md 2>/dev/null || rm -f CHANGELOG.md
+```
+
+If the push fails for a network or login reason, run only the `git push` line again. If it is
+rejected because `main` moved, nothing was published. Drop the local tag and release
 commit, then run the block again. Do not rebase the commit: the tag would stay on the old one.
 
 ```bash
