@@ -25,23 +25,36 @@ Commits since the last tag (`[bump]` in `cliff.toml`: `feat` bumps minor, `fix`/
 bump patch, a breaking change bumps minor until 1.0). It exits 2 when nothing is releasable. The
 first release is `v0.1.0`.
 
-From an up-to-date `main`:
+Run the whole block. It is a subshell that stops at the first failure without closing your shell.
 
 ```bash
-VERSION=$(scripts/next-version.sh) || exit
-# the workspace version and the internal crate requirements, which must match it
-perl -pi -e 's/^version = ".*"/version = "'"$VERSION"'"/; s/^(bazel-cache-proxy-\w+ = \{.*version = )".*?"/$1"'"$VERSION"'"/' Cargo.toml
-cargo update --workspace --offline            # refresh Cargo.lock
-git cliff --tag "v$VERSION" -o CHANGELOG.md
-git add Cargo.toml Cargo.lock CHANGELOG.md
-git commit -m "chore: release v$VERSION"
-git tag "v$VERSION"
-git push --atomic origin main "v$VERSION"
+(
+  set -euo pipefail
+  [ "$(git branch --show-current)" = main ] || { echo "not on main" >&2; exit 1; }
+  [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "uncommitted changes" >&2; exit 1; }
+  git pull --ff-only origin main
+  VERSION=$(scripts/next-version.sh)
+  # the workspace version and the internal crate requirements, which must match it
+  perl -pi -e 's/^version = ".*"/version = "'"$VERSION"'"/; s/^(bazel-cache-proxy-\w+ = \{.*version = )".*?"/$1"'"$VERSION"'"/' Cargo.toml
+  cargo update --workspace                      # refresh Cargo.lock
+  git cliff --tag "v$VERSION" -o CHANGELOG.md
+  git add Cargo.toml Cargo.lock CHANGELOG.md
+  git commit -m "chore: release v$VERSION"
+  git tag "v$VERSION"
+  git push --atomic origin main "v$VERSION"
+)
 ```
 
 The tag must match the `Cargo.toml` version. The push starts `release.yml`, which builds the
 targets in `dist-workspace.toml`, creates the GitHub Release with that version's changelog section,
 and publishes the Homebrew formula.
+
+If the push is rejected because `main` moved, nothing was published. Drop the local tag and release
+commit, then run the block again. Do not rebase the commit: the tag would stay on the old one.
+
+```bash
+git tag -d "$(git describe --tags --exact-match HEAD)" && git reset --hard HEAD~1
+```
 
 ## crates.io
 

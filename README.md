@@ -24,13 +24,13 @@ Other backends: local disk, S3, GCS, SQLite, and a layered L1/L2 combination.
 
 ## Install
 
-No release has been published yet. Until then, build from source:
+Build from source:
 
 ```sh
 cargo install --git https://github.com/tstapler/bazel-cache-proxy --locked bazel-cache-proxy
 ```
 
-From the first release on, prebuilt Linux (static musl) and macOS binaries are on the
+From release v0.1.0 on, prebuilt Linux (static musl) and macOS binaries are on the
 [releases page](https://github.com/tstapler/bazel-cache-proxy/releases), with a shell installer:
 
 ```sh
