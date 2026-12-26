@@ -2511,6 +2511,8 @@ mod tests {
         fail_http: Option<u16>,
         /// Delay every save, to make a flush take measurable time.
         save_delay: Option<std::time::Duration>,
+        /// Saves of keys containing this text take this long instead of `save_delay`.
+        slow_save: Option<(&'static str, std::time::Duration)>,
         /// Every key a save was attempted for, failed or not.
         attempts: StdMutex<Vec<String>>,
     }
@@ -2571,7 +2573,8 @@ mod tests {
         async fn save(&self, key: &str, data: Vec<u8>) -> Result<SaveOutcome, CacheError> {
             use std::sync::atomic::Ordering::SeqCst;
             self.attempts.lock().unwrap().push(key.to_string());
-            if let Some(d) = self.save_delay {
+            let slow = self.slow_save.filter(|(s, _)| key.contains(s));
+            if let Some(d) = slow.map(|(_, d)| d).or(self.save_delay) {
                 tokio::time::sleep(d).await;
             }
             if let Some(fails) = *self.fail_saves.lock().unwrap() {
@@ -6213,33 +6216,64 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    /// Flushes 12 one-blob packs and an action result naming the newest blob under a 600 ms
+    /// cut-off (CAS uploads stop at 450 ms; the action-result pack needs 75 ms left). Run under
+    /// paused time, so only the fake saves take any.
+    async fn flush_with_cutoff(
+        t: &Arc<FakeTransport>,
+        d: &TempDir,
+    ) -> (PackBackend, Vec<String>, String, FlushReport) {
+        let mut c = cfg(d, "1-1");
+        c.max_packs = 32;
+        let b = PackBackend::open(c, t.clone()).await.unwrap();
+        let hs = put_packs(&b, 12, d, 24).await;
+        let ac = put_raw(&b, EntryKind::AC, "ac", ac_for(&hs[11..])).await;
+        let start = tokio::time::Instant::now();
+        let cutoff = start + std::time::Duration::from_millis(600);
+        let r = b.flush_by(Some(cutoff)).await.unwrap();
+        assert!(
+            tokio::time::Instant::now() < cutoff,
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(r.partial && r.manifest_key.is_some(), "{r:?}");
+        (b, hs, ac, r)
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_cutoff_leaves_time_for_the_manifest_and_never_overruns() {
         let t = Arc::new(FakeTransport {
             save_delay: Some(std::time::Duration::from_millis(50)),
             ..Default::default()
         });
         let d = TempDir::new().unwrap();
-        let mut c = cfg(&d, "1-1");
-        c.max_packs = 32;
-        let b = PackBackend::open(c, t.clone()).await.unwrap();
-        let hs = put_packs(&b, 12, &d, 24).await;
-        let ac = put_raw(&b, EntryKind::AC, "ac", ac_for(&hs[11..])).await;
-        let start = tokio::time::Instant::now();
-        let cutoff = start + std::time::Duration::from_millis(600);
-        let r = b.flush_by(Some(cutoff)).await.unwrap();
-        // Slack for timer and scheduler jitter on a loaded runner (CI saw 0.2 ms over); an upload
-        // or manifest that ignored the cutoff would overrun by a whole 50 ms step or more.
-        assert!(
-            start.elapsed() < std::time::Duration::from_millis(630),
-            "{:?}",
-            start.elapsed()
-        );
-        assert!(r.partial && r.manifest_key.is_some(), "{r:?}");
+        let (_b, hs, ac, r) = flush_with_cutoff(&t, &d).await;
         // Whatever was uploaded is reachable from the manifest.
         let (b2, _d2) = restored(&t, "2-1").await;
         assert!(read(&b2, EntryKind::CAS, &hs[11]).await.is_some());
         assert!(read(&b2, EntryKind::AC, &ac).await.is_some(), "{r:?}");
+    }
+
+    /// The reserve bounds when a blob pack may start, not when it ends. One that ends too late
+    /// costs the action result this flush, but not the manifest while that still fits.
+    #[tokio::test(start_paused = true)]
+    async fn an_action_result_waits_when_a_slow_pack_used_up_the_cutoff_reserve() {
+        let t = Arc::new(FakeTransport {
+            save_delay: Some(std::time::Duration::from_millis(50)),
+            // The third pack starts at 100 ms and ends at 540 ms: 60 ms before the cut-off.
+            slow_save: Some(("-f1-2", std::time::Duration::from_millis(440))),
+            ..Default::default()
+        });
+        let d = TempDir::new().unwrap();
+        let (b, hs, ac, r) = flush_with_cutoff(&t, &d).await;
+        assert_eq!((r.packs_uploaded, r.blobs_pending), (3, 10), "{r:?}");
+        let (b2, _d2) = restored(&t, "2-1").await;
+        assert!(read(&b2, EntryKind::CAS, &hs[11]).await.is_some());
+        assert!(read(&b2, EntryKind::AC, &ac).await.is_none(), "{r:?}");
+
+        b.flush().await.unwrap();
+        let (b3, _d3) = restored(&t, "3-1").await;
+        assert!(read(&b3, EntryKind::AC, &ac).await.is_some());
     }
 
     /// The flush action publishes with `flush` and then signals the process, whose shutdown
