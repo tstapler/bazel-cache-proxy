@@ -208,6 +208,7 @@ _bazel_once() {
 bazel_publish() {
   local label=$1 name=$2 before executed
   before=$(pstat "$name" .ac_puts)
+  log "load before bazel $label: $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || uptime)"
   _bazel_once "$@" --remote_timeout=60s
   executed=$(bep_executed "$label")
   assert_ge "$executed" 1 "$label: actions executed"
