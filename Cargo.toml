@@ -23,7 +23,7 @@ bazel-cache-proxy-gha = { path = "crates/bazel-cache-proxy-gha", version = "0.1.
 bazel-cache-proxy-sqlite = { path = "crates/bazel-cache-proxy-sqlite", version = "0.1.0" }
 axum = { version = "0.8", features = ["macros"] }
 tonic = { version = "0.12", features = ["transport"] }
-prost = "0.13"
+prost = "0.14"
 tonic-build = "0.12"
 prost-build = "0.13"
 object_store = { version = "0.14", features = ["aws", "gcp"] }
