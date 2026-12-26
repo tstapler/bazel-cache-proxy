@@ -2490,6 +2490,11 @@ mod tests {
         fail_pack_restore: bool,
         /// Delay restores of keys containing this text, to force out-of-order completion.
         slow_key: Option<&'static str>,
+        /// Delay every pack restore, on top of `slow_key`'s.
+        restore_delay: Option<std::time::Duration>,
+        /// Pack restores running now, and the most that ran at once.
+        restoring: std::sync::atomic::AtomicUsize,
+        most_restoring: std::sync::atomic::AtomicUsize,
         /// Saves of keys containing this text report success but are silently lost.
         lose_saves: Option<&'static str>,
         /// The next N `exists` probes of pack keys answer false, as a lagging service would.
@@ -2533,8 +2538,20 @@ mod tests {
             if self.fail_restore || (self.fail_pack_restore && key.contains("-pack-")) {
                 return Err(CacheError::BackendUnavailable("down".into()));
             }
+            use std::sync::atomic::Ordering::SeqCst;
+            let pack = key.contains("-pack-");
+            if pack {
+                let now = self.restoring.fetch_add(1, SeqCst) + 1;
+                self.most_restoring.fetch_max(now, SeqCst);
+            }
+            if let Some(d) = self.restore_delay.filter(|_| pack) {
+                tokio::time::sleep(d).await;
+            }
             if self.slow_key.is_some_and(|s| key.contains(s)) {
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+            if pack {
+                self.restoring.fetch_sub(1, SeqCst);
             }
             let e = self.entries.lock().unwrap();
             let found = e.iter().find(|(k, _)| k == key).or_else(|| {
@@ -5559,9 +5576,10 @@ mod tests {
         assert_eq!(a.state.lock().await.new_blobs.len(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn restore_downloads_packs_concurrently_but_applies_them_in_order() {
         let t = Arc::new(FakeTransport::default());
+        let key = "d".repeat(64);
         let mut hashes = Vec::new();
         for i in 0..6 {
             let d = TempDir::new().unwrap();
@@ -5569,23 +5587,31 @@ mod tests {
                 .await
                 .unwrap();
             hashes.push(put(&a, EntryKind::CAS, format!("blob-{i}").as_bytes()).await);
+            put_ac(&a, &key, ac_body(&format!("v{i}"))).await;
             a.flush().await.unwrap();
         }
+        // Every pack takes 20 ms and the oldest 100 ms, so it finishes after all the others.
         let slow = Arc::new(FakeTransport {
             entries: StdMutex::new(t.entries.lock().unwrap().clone()),
-            slow_key: Some("-pack-"),
+            restore_delay: Some(std::time::Duration::from_millis(20)),
+            slow_key: Some("-pack-0-1-"),
             ..Default::default()
         });
         let d = TempDir::new().unwrap();
-        let started = std::time::Instant::now();
-        let b = PackBackend::open(cfg(&d, "9-1"), slow).await.unwrap();
-        let took = started.elapsed();
-        // 6 packs x 80 ms each would take 480 ms one after another.
-        assert!(took < std::time::Duration::from_millis(400), "{took:?}");
+        let b = PackBackend::open(cfg(&d, "9-1"), slow.clone())
+            .await
+            .unwrap();
         for h in &hashes {
             assert!(read(&b, EntryKind::CAS, h).await.is_some());
         }
+        assert_eq!(read(&b, EntryKind::AC, &key).await.unwrap(), ac_body("v5"));
+        // The pack about to be applied, plus a full window behind it.
+        let most = slow
+            .most_restoring
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(most, RESTORE_CONCURRENCY + 1);
     }
+
     #[test]
     fn a_pack_naming_one_entry_twice_unpacks_without_leaving_staging_files() {
         let d = TempDir::new().unwrap();
