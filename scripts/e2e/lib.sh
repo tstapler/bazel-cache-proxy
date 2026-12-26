@@ -201,14 +201,17 @@ _bazel_once() {
   log "bazel $label: rc=$BZ_RC $(bep_summary "$label")"
 }
 
-# bazel_publish <label> <proxy-name> [flags...]: bazel_run for a build whose uploads a later
-# assertion depends on. Bazel drops an upload that exceeds --remote_timeout and the build still
-# succeeds, so these builds wait longer, and every executed action's result must reach the proxy.
+# bazel_publish <label> <proxy-name> [flags...]: a build whose uploads a later assertion depends
+# on. Bazel drops an upload that exceeds --remote_timeout and the build still succeeds, so these
+# builds wait longer, and every executed action's result must reach the proxy. No breaker retry:
+# the retry would mostly hit, and its counts could not show what the first attempt lost.
 bazel_publish() {
-  local label=$1 name=$2 before
+  local label=$1 name=$2 before executed
   before=$(pstat "$name" .ac_puts)
-  bazel_run "$@" --remote_timeout=60s
-  assert_ge "$(($(pstat "$name" .ac_puts) - before))" "$(bep_executed "$label")" "$label: action results stored by the proxy"
+  _bazel_once "$@" --remote_timeout=60s
+  executed=$(bep_executed "$label")
+  assert_ge "$executed" 1 "$label: actions executed"
+  assert_ge "$(($(pstat "$name" .ac_puts) - before))" "$executed" "$label: action results stored by the proxy"
 }
 
 bep_metric() { # label jq-expr over runnerCount entries ($r)

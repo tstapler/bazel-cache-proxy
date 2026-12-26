@@ -48,5 +48,4 @@ stall=$!
 bazel_publish stalled p
 wait "$stall"
 assert_build_ok stalled
-assert_eq "$(bep_hits stalled)" 0 "remote hits (a hit would mean the build was retried)"
 assert_le "$(cat "$work/frozen-at")" "$(($(bep_executed stalled) - 1))" "results stored when the proxy froze"
