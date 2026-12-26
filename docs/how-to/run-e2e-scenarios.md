@@ -31,7 +31,7 @@ circuit breaker `failure` with threshold 10 over 60 s, `--remote_download_toplev
 
 | Script | Proves |
 |---|---|
-| `00-harness-controls` | Negative controls: one build against a refused cache address with a failing test shows that the circuit-breaker grep, failing-test count, hit and executed counts, hash comparison and numeric guards each FAIL when the property is false. |
+| `00-harness-controls` | Negative controls: one build against a refused cache address with a failing test shows that the circuit-breaker grep, failing-test count, hit and executed counts, hash comparison and numeric guards each FAIL when the property is false. `bazel_publish` fails when results are not uploaded, and passes a build during which the proxy is frozen for 8 s. |
 | `01-cold-warm` | Cold build, flush, a new proxy process with an empty store restores, rebuild executes 0 actions with a remote hit for every action the cold build ran and 0 AC/CAS misses, byte-identical outputs (toplevel); the same with `--remote_download_minimal` (no outputs downloaded, so no hash check).  |
 | `02-degraded-restore` | Three packs deleted from the service: Bazel still builds correctly, no CAS 404 follows an AC hit (`cas_get.miss == 0`), `dangling_ac_dropped` counts the withheld results, the circuit breaker stays closed, the next flush heals the chain.  |
 | `03-flush-under-failure` | Every pack create declined: flush answers 503 and publishes nothing; two packs declined: 200 with `partial`, `packs_failed`, `blobs_pending`; storage quota: consistent chain. After each, a restore never serves a result without its outputs and a later flush converges to 0 executed actions.  |
@@ -74,3 +74,6 @@ afterwards. Most scenarios append their headline numbers to the job summary;.
 - The 3 s Bazel remote timeout can trip the circuit breaker on a loaded runner. `bazel_run` logs the load
   and retries a build once only when the breaker message appears and the proxy shows no dangling
   drops and no CAS misses.
+- Bazel drops an upload that exceeds `--remote_timeout` with only a warning. Builds whose results a
+  later step replays (`build_chain`, the damaged build of `05-pruner-legacy`) use `bazel_publish`:
+  a 60 s timeout, plus a check that every executed action's result reached the proxy.

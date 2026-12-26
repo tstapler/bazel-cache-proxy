@@ -33,3 +33,20 @@ expect_fail assert_le "" 40 "empty input"            # numeric guard
 expect_fail assert_ge "null" 0 "null input"
 assert_eq "$(fake_count -pack-)" 0 "fake service count on an empty service"
 expect_fail assert_ge "$(fake_count -pack-)" 1 "packs"
+
+# A publishing build notices a result that never reached the proxy, and outlasts a proxy that
+# stalls for longer than the CI flags' timeout and retry.
+proxy_start p 19090
+expect_fail bazel_publish unpublished p --noremote_upload_local_results
+rm "$ws/fail.sh"; sed -i '/always_fails/d' "$ws/BUILD.bazel"
+(
+  for _ in {1..1200}; do [[ $(pstat p .ac_puts) -ge 40 ]] && break; sleep 0.1; done
+  pstat p .ac_puts >"$work/frozen-at"
+  kill -STOP "${PROXY_PID[p]}"; sleep 8; kill -CONT "${PROXY_PID[p]}"
+) &
+stall=$!
+bazel_publish stalled p
+wait "$stall"
+assert_build_ok stalled
+assert_eq "$(bep_hits stalled)" 0 "remote hits (a hit would mean the build was retried)"
+assert_le "$(cat "$work/frozen-at")" "$(($(bep_executed stalled) - 1))" "results stored when the proxy froze"
