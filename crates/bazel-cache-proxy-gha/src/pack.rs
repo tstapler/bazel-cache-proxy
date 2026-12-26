@@ -5590,7 +5590,7 @@ mod tests {
             put_ac(&a, &key, ac_body(&format!("v{i}"))).await;
             a.flush().await.unwrap();
         }
-        // Every pack takes 20 ms and the oldest 100 ms, so it finishes after all the others.
+        // The oldest pack takes 100 ms and the rest 20 ms, so those fetched with it finish first.
         let slow = Arc::new(FakeTransport {
             entries: StdMutex::new(t.entries.lock().unwrap().clone()),
             restore_delay: Some(std::time::Duration::from_millis(20)),
