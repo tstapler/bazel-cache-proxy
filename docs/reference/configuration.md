@@ -73,7 +73,7 @@ local LRU evicted later. Only local files are consulted. Counted in `dangling_ac
 
 ## Shutdown flush
 
-The shutdown flush is given an absolute cut-off a little before `shutdown_flush_timeout_secs`, and the time it waits for another flush's lock counts against it. CAS uploads stop a reserve (up to 30 s) before the cut-off so the action-result pack and the manifest still go out; the manifest republish and the rewrite-after-a-peer rounds are skipped once the cut-off is near. The hard timeout remains the backstop.
+The shutdown flush is given an absolute cut-off a little before `shutdown_flush_timeout_secs`, and the time it waits for another flush's lock counts against it. No CAS pack is started within a reserve (up to 30 s) before the cut-off, to leave time for the action-result pack and the manifest. A pack already uploading runs on, and if it ends too close to the cut-off (within 5 s at most) the action-result pack is left out and the flush reports partial; the manifest republish and the rewrite-after-a-peer rounds are skipped once the cut-off is near. The hard timeout remains the backstop.
 
 After a `POST /admin/flush` in which nothing failed or was cut off, the shutdown flush does nothing unless something was written since: what did not fit in `max_packs` would not fit a second time, and trying would rewrite the whole cache while the process is exiting.
 
