@@ -25,7 +25,7 @@ axum = { version = "0.8", features = ["macros"] }
 tonic = { version = "0.12", features = ["transport"] }
 prost = "0.13"
 tonic-build = "0.12"
-prost-build = "0.13"
+prost-build = "0.14"
 object_store = { version = "0.14", features = ["aws", "gcp"] }
 # rustls, not the default native-tls: the static musl release builds have no OpenSSL to link.
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "http2", "charset", "system-proxy", "rustls-tls-native-roots"] }
