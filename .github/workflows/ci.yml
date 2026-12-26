@@ -98,7 +98,6 @@ jobs:
         include:
           - { target: x86_64-unknown-linux-musl, runner: ubuntu-22.04 }
           - { target: aarch64-unknown-linux-musl, runner: ubuntu-22.04-arm }
-          - { target: x86_64-apple-darwin, runner: macos-15-intel }
           - { target: aarch64-apple-darwin, runner: macos-15 }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -111,3 +110,17 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       # --locked: `cargo install --git ... --locked` users need a current Cargo.lock
       - run: cargo build --locked --profile dist --target ${{ matrix.target }} -p bazel-cache-proxy
+
+  # Same as release-build, kept off pull requests because the Intel runner takes about 15 minutes.
+  release-build-intel-mac:
+    name: Release build (x86_64-apple-darwin)
+    if: github.event_name == 'push'
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --locked --profile dist --target x86_64-apple-darwin -p bazel-cache-proxy
