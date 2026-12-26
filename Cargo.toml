@@ -11,7 +11,16 @@ members = [
 ]
 resolver = "2"
 
+[workspace.package]
+version = "0.1.0"
+
 [workspace.dependencies]
+bazel-cache-proxy-core = { path = "crates/bazel-cache-proxy-core", version = "0.1.0" }
+bazel-cache-proxy-disk = { path = "crates/bazel-cache-proxy-disk", version = "0.1.0" }
+bazel-cache-proxy-s3 = { path = "crates/bazel-cache-proxy-s3", version = "0.1.0" }
+bazel-cache-proxy-gcs = { path = "crates/bazel-cache-proxy-gcs", version = "0.1.0" }
+bazel-cache-proxy-gha = { path = "crates/bazel-cache-proxy-gha", version = "0.1.0" }
+bazel-cache-proxy-sqlite = { path = "crates/bazel-cache-proxy-sqlite", version = "0.1.0" }
 axum = { version = "0.8", features = ["macros"] }
 tonic = { version = "0.12", features = ["transport"] }
 prost = "0.13"
@@ -55,3 +64,9 @@ bytesize = { version = "1", features = ["serde"] }
 mockall = "0.13"
 wiremock = "0.6"
 tokio-test = "0.4"
+
+# The profile that `dist` builds release artifacts with.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+strip = true

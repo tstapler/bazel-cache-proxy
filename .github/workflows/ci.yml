@@ -87,14 +87,19 @@ jobs:
       - run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
       - run: '"$(go env GOPATH)"/bin/actionlint'
 
-  # Mirrors release-please.yml's Linux builds so a broken one fails on the PR, not at release time.
-  musl:
+  # release.yml builds only when a tag is pushed, so build its targets here first. Kept outside
+  # release.yml so that pull request code never runs with that workflow's write token.
+  release-build:
     name: Release build (${{ matrix.target }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+        include:
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-22.04-arm }
+          - { target: x86_64-apple-darwin, runner: macos-15-intel }
+          - { target: aarch64-apple-darwin, runner: macos-15 }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with: { persist-credentials: false }
@@ -102,7 +107,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
-        with:
-          tool: cross
-      - run: cross build --release --locked --target ${{ matrix.target }} -p bazel-cache-proxy
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      # --locked: `cargo install --git ... --locked` users need a current Cargo.lock
+      - run: cargo build --locked --profile dist --target ${{ matrix.target }} -p bazel-cache-proxy

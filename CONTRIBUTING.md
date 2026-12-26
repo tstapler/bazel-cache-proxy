@@ -1,8 +1,8 @@
 # Contributing
 
 Pull requests are welcome. Use [Conventional Commits](https://www.conventionalcommits.org/)
-(`feat:`, `fix:`, `docs:`, `chore:` ...); release-please derives versions and the changelog
-from them.
+(`feat:`, `fix:`, `docs:`, `chore:` ...); the next version and the changelog are derived from
+them when a maintainer cuts a release ([RELEASE.md](RELEASE.md)).
 
 Before opening a PR, run what CI runs:
 
