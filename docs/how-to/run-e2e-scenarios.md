@@ -74,6 +74,6 @@ afterwards. Most scenarios append their headline numbers to the job summary;.
 - The 3 s Bazel remote timeout can trip the circuit breaker on a loaded runner. `bazel_run` logs the load
   and retries a build once only when the breaker message appears and the proxy shows no dangling
   drops and no CAS misses.
-- Bazel drops an upload that exceeds `--remote_timeout` with only a warning. Builds whose results a
-  later step replays (`build_chain`, the damaged build of `05-pruner-legacy`) use `bazel_publish`:
+- Bazel drops an upload that exceeds `--remote_timeout` with only a warning. `build_chain` and the damaged build of
+  `05-pruner-legacy`, whose results a later step replays, use `bazel_publish`:
   a 60 s timeout, plus a check that every executed action's result reached the proxy.

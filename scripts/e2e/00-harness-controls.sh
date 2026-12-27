@@ -2,7 +2,7 @@
 # Scenario 0: negative controls for the harness itself. Each assertion helper the other scenarios
 # lean on (circuit-breaker grep, failing-test detection, hit and executed counts, hash comparison,
 # numeric guards) is shown to FAIL on input where the property is false, so a green scenario
-# cannot be a vacuous pass. One build against a refused cache address with one failing test added.
+# cannot be a vacuous pass. Uses a refused cache address with a failing test, then a proxy frozen mid-build.
 . "$(dirname "$0")/lib.sh"
 e2e_init 00-harness-controls
 expect_fail() { # assertion... : must fail
@@ -43,9 +43,10 @@ rm "$ws/fail.sh"; sed -i '/always_fails/d' "$ws/BUILD.bazel"
   for _ in {1..1200}; do [[ $(pstat p .ac_puts) -ge 40 ]] && break; sleep 0.1; done
   pstat p .ac_puts >"$work/frozen-at"
   kill -STOP "${PROXY_PID[p]}"; sleep 8; kill -CONT "${PROXY_PID[p]}"
-) &
+) 9>&- & # must not outlive a failed run while holding the scenario lock
 stall=$!
 bazel_publish stalled p
 wait "$stall"
 assert_build_ok stalled
+assert_ge "$(cat "$work/frozen-at")" 40 "results stored when the proxy froze"
 assert_le "$(cat "$work/frozen-at")" "$(($(bep_executed stalled) - 1))" "results stored when the proxy froze"
