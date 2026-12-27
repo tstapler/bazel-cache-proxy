@@ -201,6 +201,20 @@ _bazel_once() {
   log "bazel $label: rc=$BZ_RC $(bep_summary "$label")"
 }
 
+# bazel_publish <label> <proxy-name> [flags...]: a build whose uploads a later assertion depends
+# on. Bazel drops an upload that exceeds --remote_timeout and the build still succeeds, so these
+# builds wait longer, and every executed action's result must reach the proxy. No breaker retry:
+# the retry would mostly hit, and its counts could not show what the first attempt lost.
+bazel_publish() {
+  local label=$1 name=$2 before executed
+  before=$(pstat "$name" .ac_puts)
+  log "load before bazel $label: $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || uptime)"
+  _bazel_once "$@" --remote_timeout=60s
+  executed=$(bep_executed "$label")
+  assert_ge "$executed" 1 "$label: actions executed"
+  assert_ge "$(($(pstat "$name" .ac_puts) - before))" "$executed" "$label: action results stored by the proxy"
+}
+
 bep_metric() { # label jq-expr over runnerCount entries ($r)
   jq -s "[.[]|select(.id.buildMetrics)|.buildMetrics.actionSummary.runnerCount[]?|$2]|add // 0" "$work/bep-$1.json"
 }
@@ -249,7 +263,7 @@ build_chain() {
   for g in 1 2 3; do
     set_salt "salt-$g"
     RUN_ID=$((100 + g)) proxy_start "g$g" 19090 "${PACKS[@]}"
-    bazel_run "chain-$g" "g$g"
+    bazel_publish "chain-$g" "g$g"
     assert_build_ok "chain-$g"
     proxy_flush "g$g"
     assert_eq "$FLUSH_CODE" 200 "chain generation $g: flush HTTP status"

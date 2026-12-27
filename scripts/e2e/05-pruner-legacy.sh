@@ -18,7 +18,7 @@ assert_eq "$(grep -c -- '-manifest-' <<<"$PRUNED" || true)" 0 "manifests the leg
 RUN_ID=9 proxy_start v 19090 "${PACKS[@]}"
 log "restore: $(proxy_stats v | jq -c '{restore_packs,restore_blobs,restore_packs_dropped,restore_degraded}')"
 set_salt salt-3
-bazel_run damaged v
+bazel_publish damaged v # "healed" below replays exactly what this build uploaded
 assert_eq "$BZ_RC" 0 "bazel exit code with the pruned chain"
 assert_eq "$(bep_failed_tests damaged)" 0 "failing tests with the pruned chain"
 assert_same_blobs chain-3 damaged
