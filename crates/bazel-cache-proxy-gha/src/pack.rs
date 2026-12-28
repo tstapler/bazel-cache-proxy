@@ -467,8 +467,6 @@ impl PackBackend {
         // Downloads run in spawned tasks ahead of the unpacker, which applies packs in manifest
         // order (oldest first, so a later AC rewrite wins). The window is bounded by count and
         // by pack size so scratch disk stays small; nothing is held in memory.
-        let restore_epoch = std::time::SystemTime::now()
-            - std::time::Duration::from_secs(manifest.packs.len() as u64 + 1);
         let mut unpacked = 0u64;
         let mut todo = manifest.packs.iter().cloned().peekable();
         let mut pending: VecDeque<(PackRef, AbortOnDrop<FetchResult>)> = VecDeque::new();
@@ -486,13 +484,14 @@ impl PackBackend {
             match fetched {
                 Ok(Some(tmp)) => {
                     let root = cfg.root.clone();
-                    // Packs apply oldest first; stamp their files in that order so the store
-                    // keeps a recency (the unpack time would be the same for all of them).
-                    let stamp = restore_epoch + std::time::Duration::from_secs(unpacked);
+                    // Entries written before packs carried mtimes are stamped in manifest order,
+                    // near the epoch so they rank older than every dated entry.
+                    let stamp =
+                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1 + unpacked);
                     unpacked += 1;
                     let n = tokio::task::spawn_blocking(move || {
                         let stats = unpack_file(&root, tmp.path())?;
-                        for (k, h) in &stats.written {
+                        for (k, h) in &stats.undated {
                             if let Ok(f) = std::fs::File::options()
                                 .write(true)
                                 .open(root.join(k.path_segment()).join(h))
@@ -623,6 +622,8 @@ pub(crate) fn is_hash(s: &str) -> bool {
 #[derive(Default, Debug)]
 struct UnpackStats {
     written: Vec<(EntryKind, String)>,
+    /// The `written` entries whose pack recorded no mtime (their files have the unpack time).
+    undated: Vec<(EntryKind, String)>,
     rejected: u64,
 }
 
@@ -750,6 +751,16 @@ fn unpack_staged<R: Read>(
             stats.rejected += 1;
             continue;
         }
+        match entry.header().mtime().map_err(Corrupt)? {
+            0 => stats.undated.push((kind, hash.clone())),
+            secs => std::fs::File::options()
+                .write(true)
+                .open(&tmp)
+                .and_then(|f| {
+                    f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                })
+                .map_err(Local)?,
+        }
         staged.push((tmp, dir.join(&hash)));
         stats.written.push((kind, hash));
     }
@@ -858,9 +869,12 @@ fn build_pack(
             continue;
         }; // evicted since listing
         let mut header = tar::Header::new_gnu();
-        header.set_size(file.metadata()?.len());
+        let meta = file.metadata()?;
+        header.set_size(meta.len());
         header.set_mode(0o644);
-        header.set_mtime(0);
+        // Carries the entry's age across restores: eviction, trim and compaction order by it.
+        let age = meta.modified()?.duration_since(std::time::UNIX_EPOCH);
+        header.set_mtime(age.map_or(0, |d| d.as_secs()));
         builder.append_data(
             &mut header,
             format!("{kind}/{hash}"),
@@ -2929,6 +2943,50 @@ mod tests {
             ..Default::default()
         }
         .encode_to_vec()
+    }
+
+    /// An action result of one output, `len` bytes, that took `secs` to run, filed under `key`
+    /// and last written `age_s` seconds ago.
+    async fn put_timed_action(b: &PackBackend, key: &str, len: usize, secs: u64, age_s: u64) {
+        let out = format!("{key}{}", "x".repeat(len - key.len()));
+        let cas = put(b, EntryKind::CAS, out.as_bytes()).await;
+        let mut ar = ActionResult::decode(action_result(&[(&cas, len as i64)]).as_slice()).unwrap();
+        ar.execution_metadata = bazel_cache_proxy_disk::value::exec_metadata(secs * 1_000_000);
+        put_ac(b, key, ar.encode_to_vec()).await;
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age_s);
+        for (kind, hash) in [("CAS", cas.as_str()), ("AC", key)] {
+            std::fs::File::options()
+                .write(true)
+                .open(b.cfg.root.join(kind).join(hash))
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+        }
+    }
+
+    /// The newest action of a publishing run must outlive the trim a later restore does, even
+    /// when it is the cheapest to rebuild per byte: the pack round trip has to keep its age.
+    #[tokio::test]
+    async fn a_restore_over_budget_keeps_the_newest_action_however_cheap_per_byte() {
+        let t = Arc::new(FakeTransport::default());
+        let (d1, d2) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let publisher = PackBackend::open(cfg(&d1, "1-1"), t.clone()).await.unwrap();
+        for i in 0..20 {
+            let key = format!("{:064x}", 0x100 + i);
+            put_timed_action(&publisher, &key, 10_000, 60, 3600 - i).await;
+        }
+        // Sorts first by hash, so only its age can put it last.
+        let newest = format!("{:064x}", 1);
+        put_timed_action(&publisher, &newest, 30_000, 1, 0).await;
+        publisher.flush().await.unwrap();
+
+        let mut c = cfg(&d2, "2-1");
+        c.max_local_bytes = 220_000;
+        c.upload = false;
+        let consumer = PackBackend::open(c, t.clone()).await.unwrap();
+        let kept = std::fs::read_dir(d2.path().join("AC")).unwrap().count();
+        assert!(kept < 21, "the restore was meant to trim, kept {kept}");
+        assert!(read(&consumer, EntryKind::AC, &newest).await.is_some());
     }
 
     #[tokio::test]
