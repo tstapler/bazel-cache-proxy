@@ -756,10 +756,11 @@ fn unpack_staged<R: Read>(
         let age = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs));
         match age.filter(|_| secs != 0) {
             None => stats.undated.push((kind, hash.clone())),
+            // Clamped so a writer with a fast clock cannot outrank later work.
             Some(at) => std::fs::File::options()
                 .write(true)
                 .open(&tmp)
-                .and_then(|f| f.set_modified(at))
+                .and_then(|f| f.set_modified(at.min(std::time::SystemTime::now())))
                 .map_err(Local)?,
         }
         staged.push((tmp, dir.join(&hash)));
@@ -2965,10 +2966,10 @@ mod tests {
         }
     }
 
-    /// The newest action of a publishing run must outlive the trim a later restore does, even
-    /// when it is the cheapest to rebuild per byte: the pack round trip has to keep its age.
+    /// The trim a restore does must see which action is newest. The older actions tie on value,
+    /// so only age decides here; with unequal values the policy may still drop a cheap newest one.
     #[tokio::test]
-    async fn a_restore_over_budget_keeps_the_newest_action_however_cheap_per_byte() {
+    async fn a_restore_over_budget_still_knows_which_action_is_newest() {
         let t = Arc::new(FakeTransport::default());
         let (d1, d2) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         let publisher = PackBackend::open(cfg(&d1, "1-1"), t.clone()).await.unwrap();
