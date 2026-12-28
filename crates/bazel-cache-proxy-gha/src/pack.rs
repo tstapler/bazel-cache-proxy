@@ -751,14 +751,15 @@ fn unpack_staged<R: Read>(
             stats.rejected += 1;
             continue;
         }
-        match entry.header().mtime().map_err(Corrupt)? {
-            0 => stats.undated.push((kind, hash.clone())),
-            secs => std::fs::File::options()
+        let secs = entry.header().mtime().map_err(Corrupt)?;
+        // 0 is what older writers stored; a value `SystemTime` cannot hold is ignored too.
+        let age = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs));
+        match age.filter(|_| secs != 0) {
+            None => stats.undated.push((kind, hash.clone())),
+            Some(at) => std::fs::File::options()
                 .write(true)
                 .open(&tmp)
-                .and_then(|f| {
-                    f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
-                })
+                .and_then(|f| f.set_modified(at))
                 .map_err(Local)?,
         }
         staged.push((tmp, dir.join(&hash)));
