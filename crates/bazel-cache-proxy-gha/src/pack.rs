@@ -19,6 +19,7 @@ use futures::stream::{FuturesOrdered, StreamExt};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use bazel_cache_proxy_core::{
@@ -484,25 +485,12 @@ impl PackBackend {
             match fetched {
                 Ok(Some(tmp)) => {
                     let root = cfg.root.clone();
-                    // Entries written before packs carried mtimes are stamped in manifest order,
-                    // near the epoch so they rank older than every dated entry.
-                    let stamp =
-                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1 + unpacked);
+                    let stamp = legacy_stamp(unpacked);
                     unpacked += 1;
-                    let n = tokio::task::spawn_blocking(move || {
-                        let stats = unpack_file(&root, tmp.path())?;
-                        for (k, h) in &stats.undated {
-                            if let Ok(f) = std::fs::File::options()
-                                .write(true)
-                                .open(root.join(k.path_segment()).join(h))
-                            {
-                                let _ = f.set_modified(stamp);
-                            }
-                        }
-                        Ok(stats)
-                    })
-                    .await
-                    .map_err(|e| CacheError::Internal(e.to_string()))?;
+                    let n =
+                        tokio::task::spawn_blocking(move || unpack_file(&root, tmp.path(), stamp))
+                            .await
+                            .map_err(|e| CacheError::Internal(e.to_string()))?;
                     match n {
                         Ok(stats) => {
                             r.blobs += stats.written.len() as u64;
@@ -622,8 +610,6 @@ pub(crate) fn is_hash(s: &str) -> bool {
 #[derive(Default, Debug)]
 struct UnpackStats {
     written: Vec<(EntryKind, String)>,
-    /// The `written` entries whose pack recorded no mtime (their files have the unpack time).
-    undated: Vec<(EntryKind, String)>,
     rejected: u64,
 }
 
@@ -647,17 +633,29 @@ impl std::fmt::Display for UnpackError {
 /// Unpacks a pack into `root`. Only `ac/<hash>` and `cas/<hash>` regular files are accepted
 /// (no path from the archive is ever joined verbatim), CAS content must match its name, an AC
 /// entry must decode as an `ActionResult`, and no entry may exceed its size cap.
-fn unpack_file(root: &Path, file: &Path) -> Result<UnpackStats, UnpackError> {
-    unpack_file_skipping(root, file, &HashSet::new())
+fn unpack_file(
+    root: &Path,
+    file: &Path,
+    undated_at: SystemTime,
+) -> Result<UnpackStats, UnpackError> {
+    unpack_file_skipping(root, file, &HashSet::new(), undated_at)
+}
+
+/// The date for entries of the `n`th pack applied when it predates recorded mtimes: near the
+/// epoch so they rank older than every dated entry, later packs of one restore or absorb newer.
+fn legacy_stamp(n: u64) -> SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1 + n)
 }
 
 fn unpack_file_skipping(
     root: &Path,
     file: &Path,
     keep_local_ac: &HashSet<String>,
+    undated_at: SystemTime,
 ) -> Result<UnpackStats, UnpackError> {
     let f = std::fs::File::open(file).map_err(UnpackError::Local)?;
-    unpack_skipping(root, std::io::BufReader::new(f), keep_local_ac)
+    let data = std::io::BufReader::new(f);
+    unpack_skipping(root, data, keep_local_ac, undated_at)
 }
 
 /// Like [`unpack_file`], but leaves local `ac/<hash>` files named in `keep_local_ac` untouched
@@ -666,6 +664,7 @@ fn unpack_skipping<R: Read>(
     root: &Path,
     data: R,
     keep_local_ac: &HashSet<String>,
+    undated_at: SystemTime,
 ) -> Result<UnpackStats, UnpackError> {
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
     // Staged under the scratch dir (swept on open) with one file per entry, so a repeated
@@ -674,7 +673,7 @@ fn unpack_skipping<R: Read>(
         .join(TMP_DIR)
         .join(format!("u-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&stage).map_err(UnpackError::Local)?;
-    let result = unpack_staged(root, &stage, data, keep_local_ac, &mut staged);
+    let result = unpack_staged(root, &stage, data, keep_local_ac, undated_at, &mut staged);
     // Entries become visible only once the whole stream (checksum included) verified.
     let result = result.and_then(|stats| {
         for (tmp, dest) in &staged {
@@ -691,6 +690,7 @@ fn unpack_staged<R: Read>(
     stage: &Path,
     data: R,
     keep_local_ac: &HashSet<String>,
+    undated_at: SystemTime,
     staged: &mut Vec<(PathBuf, PathBuf)>,
 ) -> Result<UnpackStats, UnpackError> {
     use UnpackError::{Corrupt, Local};
@@ -754,16 +754,22 @@ fn unpack_staged<R: Read>(
         let secs = entry.header().mtime().map_err(Corrupt)?;
         // 0 is what older writers stored; a value `SystemTime` cannot hold is ignored too.
         let age = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs));
-        match age.filter(|_| secs != 0) {
-            None => stats.undated.push((kind, hash.clone())),
+        let dest = dir.join(&hash);
+        let at = match age.filter(|_| secs != 0) {
             // Clamped so a writer with a fast clock cannot outrank later work.
-            Some(at) => std::fs::File::options()
-                .write(true)
-                .open(&tmp)
-                .and_then(|f| f.set_modified(at.min(std::time::SystemTime::now())))
-                .map_err(Local)?,
-        }
-        staged.push((tmp, dir.join(&hash)));
+            Some(at) => at.min(SystemTime::now()),
+            // No recorded age: a local copy's date is better evidence than the stand-in,
+            // unless that date is itself an earlier stand-in.
+            None => std::fs::metadata(&dest)
+                .and_then(|m| m.modified())
+                .map_or(undated_at, |local| local.max(undated_at)),
+        };
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp)
+            .and_then(|f| f.set_modified(at))
+            .map_err(Local)?;
+        staged.push((tmp, dest));
         stats.written.push((kind, hash));
     }
     // tar stops at its end marker; the zstd checksum sits after it and is verified only when
@@ -1696,7 +1702,7 @@ impl PackBackend {
         keep_local_ac: &HashSet<String>,
     ) -> HashSet<String> {
         let mut absorbed = HashSet::new();
-        for p in foreign {
+        for (i, p) in (0..).zip(foreign) {
             let tmp = match fetch_pack(self.transport.as_ref(), &self.cfg.root, &p.key).await {
                 Ok(Some(t)) => t,
                 other => {
@@ -1706,11 +1712,12 @@ impl PackBackend {
                 }
             };
             let (root, skip) = (self.cfg.root.clone(), keep_local_ac.clone());
-            let done =
-                tokio::task::spawn_blocking(move || unpack_file_skipping(&root, tmp.path(), &skip))
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.map_err(|e| e.to_string()));
+            let done = tokio::task::spawn_blocking(move || {
+                unpack_file_skipping(&root, tmp.path(), &skip, legacy_stamp(i))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
             match done {
                 Ok(_) => {
                     absorbed.insert(p.key.clone());
@@ -3064,6 +3071,19 @@ mod tests {
         b.into_inner().unwrap().finish().unwrap()
     }
 
+    #[test]
+    fn a_later_undated_pack_dates_a_repeated_entry_later() {
+        let d = TempDir::new().unwrap();
+        let h = "a".repeat(64);
+        let pack = tar_zst(&[(&format!("ac/{h}"), &valid_ac())]);
+        for n in 0..2 {
+            let at = legacy_stamp(n);
+            unpack_skipping(d.path(), pack.as_slice(), &HashSet::new(), at).unwrap();
+        }
+        let meta = std::fs::metadata(d.path().join("AC").join(&h)).unwrap();
+        assert_eq!(meta.modified().unwrap(), legacy_stamp(1));
+    }
+
     fn valid_ac() -> Vec<u8> {
         ActionResult {
             exit_code: 7,
@@ -3085,7 +3105,13 @@ mod tests {
             ("cas/short", b"x"),
             (&format!("ac/{bad_name}"), &valid_ac()),
         ]);
-        let stats = unpack_skipping(dir.path(), pack.as_slice(), &HashSet::new()).unwrap();
+        let stats = unpack_skipping(
+            dir.path(),
+            pack.as_slice(),
+            &HashSet::new(),
+            std::time::UNIX_EPOCH,
+        )
+        .unwrap();
         assert_eq!((stats.written.len(), stats.rejected), (2, 3));
         assert!(dir.path().join("CAS").join(&good).exists());
         assert!(!dir.path().join("CAS").join(&bad_name).exists());
@@ -3131,7 +3157,7 @@ mod tests {
             build_pack(d.path(), &[(EntryKind::CAS, hash.clone())], &out, (3, 0)).unwrap();
         assert_eq!((n, len), (1, std::fs::metadata(&out).unwrap().len()));
         let dest = TempDir::new().unwrap();
-        unpack_file(dest.path(), &out).unwrap();
+        unpack_file(dest.path(), &out, std::time::UNIX_EPOCH).unwrap();
         assert_eq!(
             std::fs::read(dest.path().join("CAS").join(&hash)).unwrap(),
             body
@@ -4377,6 +4403,56 @@ mod tests {
             .any(|p| p.key == peer_pack));
     }
 
+    /// Compaction unpacks peers' packs too: entries from an old-format peer pack must neither
+    /// rank as new nor take the date away from a local copy.
+    #[tokio::test]
+    async fn absorbing_an_undated_pack_does_not_make_its_entries_new() {
+        let t = Arc::new(FakeTransport::default());
+        let dirs: Vec<_> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+        let mut ca = cfg(&dirs[0], "1-1");
+        ca.max_packs = 2;
+        let a = PackBackend::open(ca, t.clone()).await.unwrap();
+        let b = PackBackend::open(cfg(&dirs[1], "2-1"), t.clone())
+            .await
+            .unwrap();
+        let shared = put(&a, EntryKind::CAS, b"shared").await;
+        let dated = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(a.cfg.root.join("CAS").join(&shared))
+            .unwrap()
+            .set_modified(dated)
+            .unwrap();
+        put(&b, EntryKind::CAS, b"peer").await;
+        b.flush().await.unwrap();
+        let peer_pack = newest_manifest_of(&t).packs[0].key.clone();
+        let legacy_only = format!("{:x}", Sha256::digest(b"legacy"));
+        let legacy = tar_zst(&[
+            (&format!("cas/{shared}"), b"shared"),
+            (&format!("cas/{legacy_only}"), b"legacy"),
+        ]);
+        for (k, data) in t.entries.lock().unwrap().iter_mut() {
+            if *k == peer_pack {
+                data.clone_from(&legacy);
+            }
+        }
+        a.state.lock().await.force_compact = true; // max_packs >= 2: force the rewrite
+        assert!(a.flush().await.unwrap().compacted);
+
+        // The rewrite persists what it saw, so a later restore shows the ages it recorded.
+        let c = PackBackend::open(cfg(&dirs[2], "3-1"), t.clone())
+            .await
+            .unwrap();
+        for root in [&a.cfg.root, &c.cfg.root] {
+            let mtime = |h: &str| {
+                let meta = std::fs::metadata(root.join("CAS").join(h)).unwrap();
+                meta.modified().unwrap()
+            };
+            assert_eq!(mtime(&shared), dated);
+            assert!(mtime(&legacy_only) < dated, "{:?}", mtime(&legacy_only));
+        }
+    }
+
     /// A transport that only implements the required methods.
     struct Minimal(FakeTransport);
 
@@ -4909,7 +4985,14 @@ mod tests {
         let d = TempDir::new().unwrap();
         let f = d.path().join("p");
         std::fs::write(&f, old).unwrap();
-        assert_eq!(unpack_file(d.path(), &f).ok().unwrap().written.len(), 1);
+        assert_eq!(
+            unpack_file(d.path(), &f, std::time::UNIX_EPOCH)
+                .ok()
+                .unwrap()
+                .written
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -4929,7 +5012,14 @@ mod tests {
         )
         .unwrap();
         let d2 = TempDir::new().unwrap();
-        assert_eq!(unpack_file(d2.path(), &out).ok().unwrap().written.len(), 1);
+        assert_eq!(
+            unpack_file(d2.path(), &out, std::time::UNIX_EPOCH)
+                .ok()
+                .unwrap()
+                .written
+                .len(),
+            1
+        );
         assert_eq!(
             std::fs::read(d2.path().join(EntryKind::CAS.path_segment()).join(&h)).unwrap(),
             data
@@ -5519,7 +5609,7 @@ mod tests {
         bytes[mid] ^= 0x01;
         std::fs::write(&out, &bytes).unwrap();
         let dest = TempDir::new().unwrap();
-        let r = unpack_file(dest.path(), &out);
+        let r = unpack_file(dest.path(), &out, std::time::UNIX_EPOCH);
         assert!(matches!(r, Err(UnpackError::Corrupt(_))), "{r:?}");
         assert!(!dest.path().join("AC").join(&h).exists());
     }
@@ -5529,7 +5619,13 @@ mod tests {
         let d = TempDir::new().unwrap();
         let h = "d".repeat(64);
         let pack = tar_zst(&[(&format!("ac/{h}"), &[0xff, 0xff, 0xff])]);
-        let stats = unpack_skipping(d.path(), pack.as_slice(), &HashSet::new()).unwrap();
+        let stats = unpack_skipping(
+            d.path(),
+            pack.as_slice(),
+            &HashSet::new(),
+            std::time::UNIX_EPOCH,
+        )
+        .unwrap();
         assert_eq!((stats.written.len(), stats.rejected), (0, 1));
         assert!(!d.path().join("AC").join(&h).exists());
         assert!(scratch_leftovers(&d).is_empty());
@@ -5567,7 +5663,13 @@ mod tests {
         }
         let z = zstd::encode_all(raw.as_slice(), 1).unwrap();
         let out = TempDir::new().unwrap();
-        let s = unpack_skipping(out.path(), z.as_slice(), &HashSet::new()).unwrap();
+        let s = unpack_skipping(
+            out.path(),
+            z.as_slice(),
+            &HashSet::new(),
+            std::time::UNIX_EPOCH,
+        )
+        .unwrap();
         assert!(s.written.is_empty(), "{:?}", s.written);
         assert!(!out.path().parent().unwrap().join("evil").exists());
     }
@@ -5680,7 +5782,13 @@ mod tests {
             (&format!("ac/{h}"), &valid_ac()),
             (&format!("ac/{h}"), &valid_ac()),
         ]);
-        let stats = unpack_skipping(d.path(), pack.as_slice(), &HashSet::new()).unwrap();
+        let stats = unpack_skipping(
+            d.path(),
+            pack.as_slice(),
+            &HashSet::new(),
+            std::time::UNIX_EPOCH,
+        )
+        .unwrap();
         assert_eq!(stats.rejected, 0);
         assert!(d.path().join("AC").join(&h).exists());
         assert!(
@@ -5695,7 +5803,13 @@ mod tests {
         let d = TempDir::new().unwrap();
         let mut pack = tar_zst(&[(&format!("ac/{}", "f".repeat(64)), &valid_ac())]);
         pack.truncate(pack.len() / 2);
-        assert!(unpack_skipping(d.path(), pack.as_slice(), &HashSet::new()).is_err());
+        assert!(unpack_skipping(
+            d.path(),
+            pack.as_slice(),
+            &HashSet::new(),
+            std::time::UNIX_EPOCH
+        )
+        .is_err());
         assert!(scratch_leftovers(&d).is_empty());
         assert!(!d.path().join("AC").join("f".repeat(64)).exists());
     }
